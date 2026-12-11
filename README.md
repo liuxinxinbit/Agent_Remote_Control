@@ -1,69 +1,71 @@
 # Agent Remote Control
 
-Agent Remote Control（ARC）让你用 Android 手机查看自己电脑上的 Codex、Antigravity 对话，跟踪任务状态，并发起或继续已授权的任务。电脑上的客户端后台运行，手机和电脑通过自建 ARC Server 同步。
+**English** · [简体中文](README.zh-CN.md)
 
-## 三端组成
+Agent Remote Control (ARC) lets you use an Android phone to browse Codex and Antigravity conversations from your own computers, follow task progress, and start or resume work in authorized workspaces. The PC client runs in the background and syncs with the phone through a self-hosted ARC server.
 
-| 组件 | 用途 | 技术栈 |
+## Components
+
+| Component | What it does | Stack |
 | --- | --- | --- |
-| Android | 注册登录、设备配对、搜索对话、查看任务回执和媒体 | Kotlin、Jetpack Compose、OkHttp、Media3 |
-| PC | 发现本机工具、读取桌面对话、管理工作区授权、接收和执行指令 | .NET 9、Avalonia，提供桌面应用和 CLI |
-| Server | 管理账号与设备、转发指令、同步在线状态及快照 | ASP.NET Core、SQLite |
+| Android | Create an account, pair computers, search conversations, and view command results and media | Kotlin, Jetpack Compose, OkHttp, Media3 |
+| PC | Detect local tools, read desktop conversations, manage workspace access, and run commands from the phone | .NET 9 and Avalonia, with a desktop app and CLI |
+| Server | Manage accounts and devices, relay commands, and sync device presence and session snapshots | ASP.NET Core, SQLite |
 
 ```mermaid
 flowchart LR
-    A["Android 手机"] <-->|HTTPS| S["自建 ARC Server"]
-    P["Windows / Linux PC 客户端"] <-->|HTTPS| S
-    P <--> C["本机 Codex"]
-    P <--> G["本机 Antigravity"]
+    A["Android phone"] <-->|HTTPS| S["Self-hosted ARC server"]
+    P["Windows / Linux PC client"] <-->|HTTPS| S
+    P <--> C["Local Codex"]
+    P <--> G["Local Antigravity"]
 ```
 
-## 环境要求
+## Requirements
 
-| 场景 | 要求 |
+| Use case | Requirements |
 | --- | --- |
-| 构建 Server 或 PC | .NET SDK 9，能访问 NuGet |
-| PC 端运行 | Windows 11 或具备桌面环境的 Ubuntu 24.04 x64。本机安装并登录要操作的工具 |
-| 构建 Android | JDK 17、Android SDK Platform 35。仓库内附 Gradle 8.9 Wrapper |
-| Android 运行 | Android 8.0（API 26）及以上 |
-| 自建线上 Server | Linux 主机、域名和 HTTPS。可用 Nginx 终止 TLS，配置见 [部署与运维](deploy/README.md) |
+| Build the server or PC client | .NET 9 SDK with access to NuGet |
+| Run the PC client | Windows 11 or Ubuntu 24.04 x64 with a desktop environment. Install and sign in to each tool you want to use. |
+| Build Android | JDK 17 and Android SDK Platform 35. The repository includes the Gradle 8.9 Wrapper. |
+| Run Android | Android 8.0 (API 26) or later |
+| Host the server | A Linux host, a domain, and HTTPS. For an Nginx TLS configuration, see the [deployment guide](deploy/README.md). |
 
-## 快速开始
+## Quick start
 
-在仓库根目录启动 Server。默认仅监听本机的 `127.0.0.1:5080`。
+Start the server from the repository root. It listens on `127.0.0.1:5080` by default.
 
 ```sh
 dotnet run --project src/Server/Server.csproj
 ```
 
-服务启动后，另开终端检查连接并启动 PC 客户端。
+In another terminal, check the server and start the PC client.
 
 ```sh
 curl http://127.0.0.1:5080/healthz
 dotnet run --project src/PcClient/PcClient.Desktop/PcClient.Desktop.csproj
 ```
 
-1. **设置服务器地址。** 本机联调时 PC 使用 `http://127.0.0.1:5080`，同机 Android 模拟器的调试版使用 `http://10.0.2.2:5080`。真实手机和线上环境使用自建的 HTTPS 地址。正式 Android 版本要求 HTTPS。
-2. **注册并配对电脑。** 在 Android 的「我的电脑」选择「添加电脑」生成一次性邀请码。在 PC 客户端填入服务器地址和邀请码。每台客户端创建并保存独立设备 ID，设备归当前账号管理。
-3. **授权任务执行。** 在 PC 的「远程任务权限」里授权所需工作区。需要访问整台电脑的用户可显式开启「整机授权」。关闭窗口后可让 PC 客户端继续在后台同步。
-4. **查看对话和执行任务。** 手机端选中电脑后，在「对话」搜索 Codex 或 Antigravity，点进一条对话可翻历史、查看图片和视频或继续任务。「任务」页集中显示回执和未发送草稿。
+1. **Set the server URL.** For local development, use `http://127.0.0.1:5080` on the PC and `http://10.0.2.2:5080` in a debug build running on an Android emulator on that PC. For a physical phone, use the HTTPS URL of your ARC server. Android release builds require HTTPS.
+2. **Create an account and pair your computers.** On Android, open My Computers (「我的电脑」) and select Add Computer (「添加电脑」) to create a one-time invite code. Enter the server URL and code on the PC, then select Pair and Sync (「配对并同步」). Repeat for each computer. Each PC stores its own device ID and belongs to the account that paired it.
+3. **Allow remote tasks.** On the PC, use Quick Authorize (「一键授权」) under Remote Task Permissions (「远程任务权限」) for detected Codex workspaces. To authorize a specific folder for either tool, open Advanced (「高级」) → Workspace and Security Permissions (「工作区与安全授权」). Enable full-device access (「整机授权」) if tasks need access outside those workspaces. Closing the window can leave the PC client syncing in the background.
+4. **Browse conversations and send tasks.** Select a computer on your phone. Open Conversations (「对话」) to search by title or filter by Codex or Antigravity. Open a conversation to read its history, view images or videos, or send a follow-up. Use New Task (「新建任务」) to start separate work. Open Tasks (「任务」) to see command results and unsent drafts.
 
-## 构建
+## Build
 
-### PC 和 Server
+### PC and server
 
 ```sh
 dotnet build src/Server/Server.csproj
 dotnet build src/PcClient/PcClient.sln
 ```
 
-构建 Windows 自包含 PC 客户端。Ubuntu x64 可将运行时标识换成 `linux-x64`。
+Build a self-contained Windows PC client. For Ubuntu x64, use the `linux-x64` runtime identifier and a separate output directory.
 
 ```sh
 dotnet publish src/PcClient/PcClient.Desktop/PcClient.Desktop.csproj -c Release -r win-x64 --self-contained true -o publish/pc-windows
 ```
 
-构建 Linux x64 自包含 Server。
+Build a self-contained Linux x64 server.
 
 ```sh
 dotnet publish src/Server/Server.csproj -c Release -r linux-x64 --self-contained true -o publish/server-linux
@@ -71,30 +73,30 @@ dotnet publish src/Server/Server.csproj -c Release -r linux-x64 --self-contained
 
 ### Android
 
-在 `android/` 目录运行以下命令。首次构建需要下载 Gradle 和依赖。
+Run the following from `android/`. The first build downloads Gradle and project dependencies.
 
 ```powershell
 .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest
 ```
 
-macOS 或 Linux 使用 `./gradlew :app:assembleDebug :app:testDebugUnitTest`。调试 APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。覆盖安装要求包名和签名一致，请按自己的分发流程管理签名密钥。
+On macOS or Linux, run `./gradlew :app:assembleDebug :app:testDebugUnitTest`. The debug APK is at `android/app/build/outputs/apk/debug/app-debug.apk`. Updating an installed app requires the same package name and signing key. Keep your signing key in your own release environment.
 
-### 自建地址与配置
+### Server URL and configuration
 
-服务器配置通过 `Server__DatabasePath` 等环境变量注入，模板见 [环境变量示例](deploy/env/server.env.example)。默认数据库为服务工作目录下的 `data/agent-remote-control.db`。
+Configure the server through environment variables such as `Server__DatabasePath`. The default database is `data/agent-remote-control.db` relative to the server's working directory. [Example environment file](deploy/env/server.env.example)
 
-PC 可在启动前设置 `ARC_DEFAULT_SERVER_URL`，Android 可在构建前设置同名环境变量预填地址。例如在 PowerShell 中使用 `$env:ARC_DEFAULT_SERVER_URL = "https://arc.example.com"`，并把示例域名改成自己的域名。需要把旧地址迁移到该地址时，可同时设置 `ARC_LEGACY_SERVER_URL`。已有配对使用本地保存的地址。
+Set `ARC_DEFAULT_SERVER_URL` before starting the PC client or before building Android to prefill your server URL. In PowerShell, run `$env:ARC_DEFAULT_SERVER_URL = "https://arc.example.com"` with your own domain. To migrate a saved URL to this address, also set `ARC_LEGACY_SERVER_URL` to the old URL. Paired clients normally use their saved address.
 
-## 数据和运行边界
+## Data and runtime behavior
 
-- **账号和设备**按账号隔离。手机可移除名下设备并撤销其凭据。密码由 Server 加盐哈希保存，手机和 PC 使用各自的设备凭据。
-- **历史和附件**由在线 PC 按需读取。支持在手机预览 PNG、JPEG、WebP 并播放 MP4、WebM，受文件大小和设备解码支持影响。已归档的桌面对话从列表隐藏。
-- **状态和指令**依赖 PC 端后台运行及本机工具提供的状态。原生对话能否续发取决于工具的版本、原工作区和授权。手机在 App 前台同步后续状态。
-- **部署目录与数据**通过独立 systemd 单元、数据库目录和虚拟站点管理。将运行配置、账号凭据、数据库、日志、安装包签名密钥和真实验收材料留在本机或自己的服务器上。
+- **Accounts and devices.** Each account can access its own devices and revoke a device's credentials by removing it. The server stores salted password hashes. The phone and PC use separate device credentials.
+- **History and attachments.** The online PC reads conversation history and attachments on demand. Android previews PNG, JPEG, and WebP images and plays MP4 and WebM videos, subject to file-size limits and device codec support. Archived desktop conversations are hidden.
+- **Task status and commands.** Updates depend on the PC client running and on the status available from the local tool. Resuming a desktop conversation depends on the tool version, its original workspace, and granted permissions. The Android app syncs updates while in the foreground.
+- **Deployment and data.** ARC uses a dedicated systemd service, database directory, and virtual host. Keep runtime configuration, credentials, databases, logs, signing keys, and deployment records on your own computer or server.
 
-## 验证
+## Verification
 
-在仓库根目录先完成 PC 和 Server 构建。以下测试使用临时服务、数据库和测试数据。
+Build the server and PC client from the repository root before running these checks. They use temporary services, databases, and test data.
 
 ```sh
 python tests/verify_accounts.py src/Server/bin/Debug/net9.0/Server.dll
@@ -106,12 +108,12 @@ python tests/verify_antigravity_run_state.py
 python tests/verify_codex_conversation_activity.py src/Server/bin/Debug/net9.0/Server.dll src/PcClient/PcClient.Cli/bin/Debug/net9.0/PcClient.Cli.dll
 ```
 
-Android 单测使用 `:app:testDebugUnitTest`。Windows 上的模拟器联调入口见 [安卓云端测试脚本](tests/verify_android_cloud.py)。
+Run `:app:testDebugUnitTest` for Android unit tests. For end-to-end testing on a Windows Android emulator, see the [emulator verification script](tests/verify_android_cloud.py).
 
-## 目录导航
+## Project directories
 
-- [Android 应用](android/README.md)
-- [PC 工作台与 CLI](src/PcClient/README.md)
-- [工具适配器](src/AgentAdapters/README.md)
-- [Server 源码](src/Server/Program.cs)
-- [自建部署和运维](deploy/README.md)
+- [Android app](android/README.md)
+- [PC desktop app and CLI](src/PcClient/README.md)
+- [Tool adapters](src/AgentAdapters/README.md)
+- [Server](src/Server/README.md)
+- [Deployment and operations](deploy/README.md)

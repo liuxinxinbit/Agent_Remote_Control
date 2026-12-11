@@ -1,0 +1,112 @@
+# ==============================================================================
+# Agent Remote Control Server 独立 Nginx HTTPS 虚拟站点范例
+# ------------------------------------------------------------------------------
+# 目标路径示例：
+#   Debian/Ubuntu: /etc/nginx/sites-available/agent-remote-control.conf
+#                  软链至 /etc/nginx/sites-enabled/agent-remote-control.conf
+#   RHEL/CentOS:   /etc/nginx/conf.d/agent-remote-control.conf
+#
+# 说明：
+# - 本文件仅为模板，不含真实域名、IP 或证书路径；部署前替换 arc.example.com。
+# - 实际部署由 Codex 在另行授权的发布任务中执行。
+# - 与现有 OccSim 虚拟站点完全独立，不得修改 OccSim 的 server 块或监听配置。
+# - 当前内测版本仅采用 HTTP 轮询（建议 2 秒间隔），本配置未启用 WebSocket（WSS）
+#   升级与原生会话流代理，WSS 与原生会话将在后续阶段单独交付。
+# ==============================================================================
+
+upstream agent_remote_control_backend {
+    server 127.0.0.1:5080;
+    keepalive 16;
+}
+
+# HTTP 入口：仅用于强制跳转 HTTPS（及可选 ACME 证书续期校验）
+server {
+    listen 80;
+    listen [::]:80;
+    server_name arc.example.com;
+
+    # 若使用 certbot webroot 续期，可取消下方注释并指向独立挑战目录：
+    # location ^~ /.well-known/acme-challenge/ {
+    #     root /var/www/certbot-arc;
+    #     default_type "text/plain";
+    # }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# HTTPS 入口：独立 TLS 终止，仅代理 /v1/ API
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name arc.example.com;
+
+    # 独立日志，与 OccSim 站点日志隔离
+    access_log /var/log/nginx/agent-remote-control.access.log;
+    error_log  /var/log/nginx/agent-remote-control.error.log warn;
+
+    # --------------------------------------------------------------------------
+    # TLS 终止配置（替换为您在目标主机申请的真实证书路径）
+    # --------------------------------------------------------------------------
+    ssl_certificate     /etc/letsencrypt/live/arc.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/arc.example.com/privkey.pem;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:ARC_SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # 基础安全响应头
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    # 与 Server__MaxSnapshotBodyBytes (262144 字节) 匹配的请求体上限
+    client_max_body_size 512k;
+
+    # --------------------------------------------------------------------------
+    # 健康检查：仅供本机维护探活，禁止公网访问
+    # --------------------------------------------------------------------------
+    # 推荐运维直接在本机调用 http://127.0.0.1:5080/healthz；
+    # 若经由 Nginx 检查，仅放行本机回环来源，外部请求返回 403。
+    location = /healthz {
+        allow 127.0.0.1;
+        allow ::1;
+        deny all;
+
+        access_log off;
+        proxy_pass http://agent_remote_control_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 5s;
+    }
+
+    # --------------------------------------------------------------------------
+    # A01 + A03-S HTTP 轮询 API 入口（/v1/*）
+    # 注意：本内测阶段为纯 HTTP JSON 轮询，不包含 Upgrade/WebSocket 代理。
+    # --------------------------------------------------------------------------
+    location /v1/ {
+        proxy_pass http://agent_remote_control_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 15s;
+        proxy_read_timeout 30s;
+        proxy_buffering off;
+    }
+
+    # 其余未定义路径一律拒绝，避免暴露无关路由
+    location / {
+        return 404;
+    }
+}

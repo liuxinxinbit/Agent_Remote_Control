@@ -1,0 +1,428 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="PcClient.Desktop.MainWindow"
+        Title="Agent Remote Control · PC 客户端"
+        Width="780"
+        Height="680"
+        MinWidth="620"
+        MinHeight="540"
+        KeyDown="OnWindowKeyDown">
+  <DockPanel Margin="16">
+    <!-- Top Minimalist Header -->
+    <Border DockPanel.Dock="Top"
+            Padding="14,12"
+            Margin="0,0,0,12"
+            CornerRadius="10"
+            BorderThickness="1"
+            BorderBrush="#44888888"
+            Background="#114488CC">
+      <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto">
+        <Grid Grid.Column="0" ColumnDefinitions="*,Auto,Auto" Margin="0,0,12,0" VerticalAlignment="Center">
+          <TextBlock x:Name="HeaderTitleText" Text="PC 客户端" FontSize="18" FontWeight="SemiBold"
+                     TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+          <Border Grid.Column="1" Padding="8,3" Margin="8,0" CornerRadius="4" Background="#224488CC">
+            <TextBlock x:Name="ShortIdText" Text="ID: --------" FontFamily="Consolas,Menlo,monospace" VerticalAlignment="Center" />
+          </Border>
+          <Button x:Name="CopyDeviceIdButton" Grid.Column="2" Content="复制 ID" Padding="10,3" Click="OnCopyDeviceIdClick" />
+        </Grid>
+        <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <Border x:Name="ConnectionBadge" Padding="8,3" CornerRadius="4" Background="#22888888" VerticalAlignment="Center">
+            <TextBlock x:Name="ConnectionStateText" Text="未配对" FontWeight="SemiBold" VerticalAlignment="Center" />
+          </Border>
+          <Button x:Name="OpenConversationsButton" Content="对话" Padding="12,5"
+                  ToolTip.Tip="查看和搜索本机对话（Ctrl+F）" Click="OnOpenConversationsClick" />
+          <Button x:Name="ToggleAdvancedButton" Content="高级" Padding="12,5"
+                  ToolTip.Tip="连接、工具和授权设置" Click="OnToggleAdvancedClick" />
+        </StackPanel>
+
+        <Grid Grid.Row="1" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,Auto" Margin="0,6,0,0">
+          <TextBlock x:Name="ConnectionMessageText" Text="未配对服务器" Opacity="0.85" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,10,0" />
+          <TextBlock x:Name="LastSyncTimeText" Grid.Column="1" Text="最后同步：从未" Opacity="0.8" FontSize="12" VerticalAlignment="Center" Margin="0,0,10,0" />
+          <CheckBox x:Name="PauseRemoteCommandsCheckBox" Grid.Column="2" Content="暂停指令" ToolTip.Tip="暂停执行远程指令，仍同步对话与状态"
+                    IsCheckedChanged="OnPauseRemoteCommandsChanged" VerticalAlignment="Center" />
+        </Grid>
+      </Grid>
+    </Border>
+
+    <!-- Bottom Feedback Bar -->
+    <Border DockPanel.Dock="Bottom"
+            Padding="10,6"
+            Margin="0,10,0,0"
+            CornerRadius="6"
+            BorderThickness="1"
+            BorderBrush="#33888888">
+      <Grid ColumnDefinitions="*,Auto">
+        <TextBlock x:Name="FeedbackText" Grid.Column="0" Text="就绪" TextTrimming="CharacterEllipsis" />
+        <TextBlock x:Name="BackgroundModeFooterText" Grid.Column="1" Text="后台同步: 待机" Opacity="0.75" FontSize="12" Margin="12,0,0,0" />
+      </Grid>
+    </Border>
+
+    <!-- Main Content Area: Minimalist View vs Advanced View -->
+    <Grid>
+      <!-- 1. Default Minimalist View -->
+      <ScrollViewer x:Name="SimpleViewScroll" IsVisible="True">
+        <StackPanel Spacing="12">
+          <!-- Pending Confirmation Banner (only shown if restart left uncertain commands) -->
+          <Border x:Name="SimplePendingAlertBorder"
+                  IsVisible="False"
+                  Padding="12"
+                  CornerRadius="8"
+                  BorderThickness="1"
+                  BorderBrush="#CCAA6600"
+                  Background="#22AA6600">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock x:Name="SimplePendingAlertText"
+                         Grid.Column="0"
+                         Text="检测到重启前结果不明确的指令，已暂停自动重发。"
+                         FontWeight="SemiBold"
+                         VerticalAlignment="Center"
+                         TextWrapping="Wrap" />
+              <Button Grid.Column="1" Content="前往处理" Margin="12,0,0,0" Click="OnOpenPendingCommandsClick" />
+            </Grid>
+          </Border>
+
+          <Border x:Name="QuickOverviewCard" IsVisible="False" Padding="14" CornerRadius="10" BorderThickness="1"
+                  BorderBrush="#334488CC" Background="#0C4488CC">
+            <StackPanel Spacing="9">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="这台电脑" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <Button x:Name="QuickSyncButton" Grid.Column="1" Content="立即同步" Click="OnSyncNowClick" />
+              </Grid>
+              <Grid ColumnDefinitions="*,*,*">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="可见对话" Opacity="0.78" />
+                  <TextBlock x:Name="OverviewConversationCountText" Text="0" FontSize="23" FontWeight="SemiBold" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Spacing="3">
+                  <TextBlock Text="进行中" Opacity="0.78" />
+                  <TextBlock x:Name="OverviewRunningCountText" Text="0" FontSize="23" FontWeight="SemiBold" />
+                </StackPanel>
+                <StackPanel Grid.Column="2" Spacing="3">
+                  <TextBlock Text="任务权限" Opacity="0.78" />
+                  <TextBlock x:Name="OverviewAccessText" Text="待授权" FontSize="19" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <!-- Server & One-Time Pairing Card -->
+          <Border Padding="14" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+            <StackPanel Spacing="10">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Grid.Column="0" Text="服务器与配对" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <Button x:Name="ToggleRepairButton" Grid.Column="1" Content="重新配对" IsVisible="False" Padding="10,3" Click="OnToggleRepairClick" />
+              </Grid>
+
+              <Grid x:Name="PairingAddressGrid" ColumnDefinitions="96,*" RowDefinitions="Auto">
+                <TextBlock Grid.Row="0" Grid.Column="0" Text="服务器地址" VerticalAlignment="Center" Margin="0,0,8,0" />
+                <TextBox x:Name="ServerUrlTextBox" Grid.Row="0" Grid.Column="1" Watermark="例如 http://127.0.0.1:5080 或 https://your-server.example" />
+              </Grid>
+
+              <StackPanel x:Name="PairingInputPanel" Spacing="8">
+                <Grid ColumnDefinitions="96,*,Auto">
+                  <TextBlock Grid.Row="0" Grid.Column="0" Text="一次性邀请码" VerticalAlignment="Center" Margin="0,0,8,0" />
+                  <TextBox x:Name="InviteCodeTextBox" Grid.Row="0" Grid.Column="1" Margin="0,0,8,0" Watermark="从手机端「添加电脑」获取一次性邀请码" />
+                  <Button x:Name="PairButton" Grid.Row="0" Grid.Column="2" Content="配对并同步" Padding="14,5" Click="OnPairClick" />
+                </Grid>
+                <TextBlock Text="首次配对后将自动恢复连接并后台轮询同步，无需重复输入邀请码。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
+              </StackPanel>
+
+              <TextBlock x:Name="PairedStatusSummaryText" IsVisible="False" Text="" FontSize="13" Opacity="0.85" TextWrapping="Wrap" />
+            </StackPanel>
+          </Border>
+
+          <Border Padding="14" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+            <StackPanel Spacing="8">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="远程任务权限" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <CheckBox x:Name="FullDeviceAccessCheckBox" Grid.Column="1" Content="整机授权"
+                          IsCheckedChanged="OnFullDeviceAccessChanged" MinHeight="44" />
+              </Grid>
+              <Grid x:Name="QuickWorkspaceSelectors" ColumnDefinitions="*,Auto">
+                <ComboBox x:Name="QuickWorkspaceCombo" Grid.Column="0" Margin="0,0,12,0"
+                          MinHeight="44" HorizontalAlignment="Stretch"
+                          PlaceholderText="自动识别工作区"
+                          AutomationProperties.Name="Codex 项目目录"
+                          SelectionChanged="OnQuickWorkspaceSelected">
+                  <ComboBox.ItemTemplate>
+                    <DataTemplate>
+                      <TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis" />
+                    </DataTemplate>
+                  </ComboBox.ItemTemplate>
+                </ComboBox>
+                <Button x:Name="QuickAuthorizeWorkspaceButton" Grid.Column="1" Content="一键授权"
+                        MinWidth="105" MinHeight="44" HorizontalContentAlignment="Center"
+                        Click="OnQuickAuthorizeWorkspaceClick" />
+              </Grid>
+              <TextBlock x:Name="QuickWorkspaceStatusText" FontSize="12" TextWrapping="Wrap" Opacity="0.85" />
+            </StackPanel>
+          </Border>
+
+          <!-- Automatic Tool Recognition Card -->
+          <Border Padding="14" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+            <StackPanel Spacing="10">
+              <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Grid.Column="0" Spacing="2">
+                  <TextBlock Text="本地工具自动识别" FontSize="15" FontWeight="SemiBold" />
+                  <TextBlock x:Name="WorkspaceSummaryText" Text="工作区: 识别完成后自动为可用工具准备隔离默认工作区" FontSize="12" Opacity="0.75" TextWrapping="Wrap" />
+                </StackPanel>
+                <Button x:Name="RediscoverToolsButton" Grid.Column="1" Content="重新识别" Padding="10,4" VerticalAlignment="Top" Click="OnRediscoverToolsClick" />
+              </Grid>
+
+              <!-- Codex Tool Row -->
+              <Border Padding="12" CornerRadius="6" BorderThickness="1" BorderBrush="#33888888">
+                <StackPanel Spacing="6">
+                  <Grid ColumnDefinitions="Auto,*,Auto">
+                    <TextBlock Grid.Column="0" Text="Codex" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" Margin="12,0,12,0" VerticalAlignment="Center">
+                      <Border Padding="6,2" CornerRadius="4" Background="#18888888">
+                        <TextBlock x:Name="CodexDesktopBadgeText" Text="原生桌面: 检测中" FontSize="12" />
+                      </Border>
+                      <Border Padding="6,2" CornerRadius="4" Background="#18888888">
+                        <TextBlock x:Name="CodexCliBadgeText" Text="CLI: 检测中" FontSize="12" />
+                      </Border>
+                    </StackPanel>
+                    <Border x:Name="CodexStatusBadge" Grid.Column="2" Padding="8,2" CornerRadius="4" Background="#22888888">
+                      <TextBlock x:Name="CodexStatusText" Text="识别中..." FontSize="12" FontWeight="SemiBold" />
+                    </Border>
+                  </Grid>
+                  <TextBlock x:Name="CodexSummaryText" Text="正在识别本地 Codex 安装与协议能力..." FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
+                  <TextBlock x:Name="CodexHintText" IsVisible="False" Text="" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+
+              <!-- Antigravity Tool Row -->
+              <Border Padding="12" CornerRadius="6" BorderThickness="1" BorderBrush="#33888888">
+                <StackPanel Spacing="6">
+                  <Grid ColumnDefinitions="Auto,*,Auto">
+                    <TextBlock Grid.Column="0" Text="Antigravity" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" Margin="12,0,12,0" VerticalAlignment="Center">
+                      <Border Padding="6,2" CornerRadius="4" Background="#18888888">
+                        <TextBlock x:Name="AgyDesktopBadgeText" Text="原生桌面: 检测中" FontSize="12" />
+                      </Border>
+                      <Border Padding="6,2" CornerRadius="4" Background="#18888888">
+                        <TextBlock x:Name="AgyCliBadgeText" Text="CLI: 检测中" FontSize="12" />
+                      </Border>
+                    </StackPanel>
+                    <Border x:Name="AgyStatusBadge" Grid.Column="2" Padding="8,2" CornerRadius="4" Background="#22888888">
+                      <TextBlock x:Name="AgyStatusText" Text="识别中..." FontSize="12" FontWeight="SemiBold" />
+                    </Border>
+                  </Grid>
+                  <TextBlock x:Name="AgySummaryText" Text="正在识别本地 Antigravity 桌面版与 agy CLI..." FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
+                  <TextBlock x:Name="AgyHintText" IsVisible="False" Text="" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+
+              <TextBlock Text="说明：自动识别仅检查已知安装位置与协议握手，不读取已有会话、不触发登录、不自动安装。已有原生桌面会话接管仍受可用接口限制。"
+                         FontSize="12"
+                         Opacity="0.68"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- 2. Advanced Configuration & Troubleshooting View (Collapsed by default) -->
+      <TabControl x:Name="AdvancedTabs" IsVisible="False">
+        <!-- Advanced Tab 1: Connection, Identity & Tool Paths -->
+        <TabItem Header="连接与工具配置">
+          <ScrollViewer>
+            <StackPanel Spacing="12" Margin="6,10,6,6">
+              <Border Padding="14" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+                <StackPanel Spacing="10">
+                  <TextBlock Text="设备身份与连接控制" FontSize="15" FontWeight="SemiBold" />
+                  <Grid ColumnDefinitions="130,*" RowDefinitions="Auto,Auto,Auto,Auto">
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="完整 PC ID:" VerticalAlignment="Center" Margin="0,0,10,8" />
+                    <SelectableTextBlock x:Name="FullDeviceIdText" Grid.Row="0" Grid.Column="1" Text="-" FontFamily="Consolas,Menlo,monospace" VerticalAlignment="Center" Margin="0,0,0,8" />
+
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="设备展示名:" VerticalAlignment="Center" Margin="0,0,10,8" />
+                    <TextBox x:Name="DisplayNameTextBox" Grid.Row="1" Grid.Column="1" Margin="0,0,0,8" Watermark="例如 Windows-Workstation / Ubuntu-Dev" />
+
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="凭据存储方式:" VerticalAlignment="Center" Margin="0,0,10,8" />
+                    <TextBlock x:Name="CredentialModeText" Grid.Row="2" Grid.Column="1" Text="-" Opacity="0.8" VerticalAlignment="Center" Margin="0,0,0,8" />
+
+                    <TextBlock Grid.Row="3" Grid.Column="0" Text="状态目录:" VerticalAlignment="Center" Margin="0,0,10,0" />
+                    <SelectableTextBlock x:Name="StateDirText" Grid.Row="3" Grid.Column="1" Text="-" Opacity="0.8" FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center" />
+                  </Grid>
+
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="CheckHealthButton" Content="检查 /healthz" Click="OnCheckHealthClick" />
+                    <Button x:Name="ToggleBackgroundButton" Content="启动后台同步" Click="OnToggleBackgroundClick" />
+                    <Button x:Name="SyncNowButton" Content="立即同步" Click="OnSyncNowClick" />
+                    <Button x:Name="UnpairButton" Content="清除本地凭据" Click="OnUnpairClick" />
+                    <Button x:Name="QuitApplicationButton" Content="退出程序" Click="OnQuitApplicationClick" />
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+
+              <Border Padding="14" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+                <StackPanel Spacing="10">
+                  <TextBlock Text="工具路径覆盖与轮询间隔" FontSize="15" FontWeight="SemiBold" />
+                  <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto">
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Codex CLI 路径:" VerticalAlignment="Center" Margin="0,0,10,8" />
+                    <TextBox x:Name="CodexExeTextBox" Grid.Row="0" Grid.Column="1" Margin="0,0,0,8" Watermark="codex 或显式绝对路径" />
+
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="Antigravity (agy):" VerticalAlignment="Center" Margin="0,0,10,8" />
+                    <TextBox x:Name="AgyExeTextBox" Grid.Row="1" Grid.Column="1" Margin="0,0,0,8" Watermark="agy 或显式绝对路径" />
+
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="轮询间隔 (秒):" VerticalAlignment="Center" Margin="0,0,10,0" />
+                    <TextBox x:Name="PollIntervalTextBox" Grid.Row="2" Grid.Column="1" Width="120" HorizontalAlignment="Left" Watermark="2" />
+                  </Grid>
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="SaveToolConfigButton" Content="保存配置并重新识别" Click="OnSaveToolConfigClick" />
+                  </StackPanel>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
+        </TabItem>
+
+        <!-- Advanced Tab 2: Custom Workspaces & Local Security Authorization -->
+        <TabItem Header="工作区与安全授权">
+          <Grid RowDefinitions="Auto,*,Auto" Margin="6,10,6,6">
+            <Border Grid.Row="0" Padding="12" Margin="0,0,0,10" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+              <StackPanel Spacing="8">
+                <TextBlock Text="添加自定义授权工作区（必须为明确的本机绝对目录）" FontSize="14" FontWeight="SemiBold" />
+                <ComboBox x:Name="DetectedCodexWorkspacesCombo"
+                          IsVisible="False"
+                          HorizontalAlignment="Stretch"
+                          PlaceholderText="从已有的 Codex 桌面会话选择原目录"
+                          SelectionChanged="OnDetectedCodexWorkspaceSelected" />
+                <Grid ColumnDefinitions="96,*,Auto" RowDefinitions="Auto,Auto,Auto">
+                  <TextBlock Grid.Row="0" Grid.Column="0" Text="绝对目录:" VerticalAlignment="Center" Margin="0,0,8,8" />
+                  <TextBox x:Name="WorkspacePathTextBox" Grid.Row="0" Grid.Column="1" Margin="0,0,8,8" Watermark="例如 C:\Projects\demo 或 /home/user/demo" />
+                  <Button x:Name="BrowseWorkspaceButton" Grid.Row="0" Grid.Column="2" Margin="0,0,0,8" Content="浏览..." Click="OnBrowseWorkspaceClick" />
+
+                  <TextBlock Grid.Row="1" Grid.Column="0" Text="展示名称:" VerticalAlignment="Center" Margin="0,0,8,8" />
+                  <TextBox x:Name="WorkspaceNameTextBox" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,0,0,8" Watermark="留空则使用目录名" />
+
+                  <TextBlock Grid.Row="2" Grid.Column="0" Text="绑定工具:" VerticalAlignment="Center" Margin="0,0,8,0" />
+                  <StackPanel Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="12">
+                    <ComboBox x:Name="WorkspaceProviderCombo" Width="160" SelectedIndex="0">
+                      <ComboBoxItem Content="codex" />
+                      <ComboBoxItem Content="antigravity" />
+                    </ComboBox>
+                    <CheckBox x:Name="WorkspaceAllowControlCheckBox" Content="允许远程发令控制" IsChecked="True" VerticalAlignment="Center" />
+                    <Button x:Name="AddWorkspaceButton" Content="添加工作区" Click="OnAddWorkspaceClick" />
+                  </StackPanel>
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <Border Grid.Row="1" Padding="10" Margin="0,0,0,10" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="已授权工作区列表（含自动隔离默认工作区与自定义目录）" FontWeight="SemiBold" Margin="0,0,0,8" />
+                <ListBox x:Name="WorkspacesListBox" />
+              </DockPanel>
+            </Border>
+
+            <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8">
+              <Button x:Name="ToggleWorkspaceControlButton" Content="切换选中工作区控制权限" Click="OnToggleWorkspaceControlClick" />
+              <Button x:Name="RemoveWorkspaceButton" Content="移除选中工作区" Click="OnRemoveWorkspaceClick" />
+            </StackPanel>
+          </Grid>
+        </TabItem>
+
+        <!-- Advanced Tab 3: Managed Sessions & Pending Confirmation -->
+        <TabItem Header="对话与回执">
+          <Grid RowDefinitions="Auto,*,Auto" Margin="6,10,6,6">
+            <Border x:Name="PendingConfirmationBorder"
+                    Grid.Row="0"
+                    IsVisible="False"
+                    Padding="12"
+                    Margin="0,0,0,10"
+                    CornerRadius="8"
+                    BorderThickness="1"
+                    BorderBrush="#CCAA6600"
+                    Background="#22AA6600">
+              <StackPanel Spacing="8">
+                <TextBlock Text="重启后检测到结果不明确的指令（已暂停自动重发，请手动确认）：" FontWeight="SemiBold" />
+                <ListBox x:Name="PendingCommandsListBox" MaxHeight="100" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <Button Content="确认已完成 (completed)" Click="OnResolveCompletedClick" />
+                  <Button Content="标记为失败 (failed)" Click="OnResolveFailedClick" />
+                </StackPanel>
+              </StackPanel>
+            </Border>
+
+            <Grid Grid.Row="1" ColumnDefinitions="235,*" Margin="0,0,0,10">
+              <Border Grid.Column="0" Padding="10" Margin="0,0,6,0" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+                <DockPanel>
+                  <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,8">
+                    <TextBox x:Name="ConversationSearchBox" Watermark="搜索标题或工具"
+                             AutomationProperties.Name="搜索对话" TextChanged="OnConversationSearchChanged" />
+                    <ComboBox x:Name="ConversationProviderFilter" HorizontalAlignment="Stretch" SelectedIndex="0"
+                              AutomationProperties.Name="筛选对话工具" SelectionChanged="OnConversationSearchChanged">
+                      <ComboBoxItem Content="全部工具" />
+                      <ComboBoxItem Content="Codex" />
+                      <ComboBoxItem Content="Antigravity" />
+                    </ComboBox>
+                    <TextBlock x:Name="ConversationMatchCountText" Opacity="0.72" FontSize="12" />
+                  </StackPanel>
+                  <ListBox x:Name="SessionsListBox" SelectionChanged="OnSessionSelectionChanged"
+                           AutomationProperties.Name="对话列表">
+                    <ListBox.ItemTemplate>
+                      <DataTemplate x:CompileBindings="False">
+                        <TextBlock Text="{Binding}" TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis" />
+                      </DataTemplate>
+                    </ListBox.ItemTemplate>
+                  </ListBox>
+                </DockPanel>
+              </Border>
+
+              <Border Grid.Column="1" Padding="10" Margin="6,0,0,0" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+                <DockPanel>
+                  <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,8">
+                    <TextBlock x:Name="ConversationTitleText" Text="选择一条对话" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap" />
+                    <TextBlock x:Name="ConversationMetaText" Opacity="0.78" TextWrapping="Wrap" />
+                    <WrapPanel>
+                      <Button x:Name="LatestHistoryButton" Content="查看最新" IsEnabled="False" Margin="0,0,6,5" Click="OnLatestHistoryClick" />
+                      <Button x:Name="OlderHistoryButton" Content="查看更早" IsEnabled="False" Margin="0,0,6,5" Click="OnOlderHistoryClick" />
+                      <Button x:Name="InterruptSessionButton" Content="中断当前回合" IsEnabled="False" Margin="0,0,0,5" Click="OnInterruptSessionClick" />
+                    </WrapPanel>
+                  </StackPanel>
+                  <ScrollViewer x:Name="ConversationScroll" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Spacing="12">
+                      <SelectableTextBlock x:Name="SessionDetailText" Text="从左侧打开一条对话。" TextWrapping="Wrap" />
+                      <StackPanel x:Name="ConversationMessagesPanel" Spacing="9" />
+                    </StackPanel>
+                  </ScrollViewer>
+                </DockPanel>
+              </Border>
+            </Grid>
+
+            <Expander Grid.Row="2" Header="最近指令回执" HorizontalAlignment="Stretch">
+              <ListBox x:Name="RecentCommandsListBox" MaxHeight="95" />
+            </Expander>
+          </Grid>
+        </TabItem>
+
+        <!-- Advanced Tab 4: Manual Diagnostics & Logs -->
+        <TabItem Header="手工排障与日志">
+          <Grid RowDefinitions="Auto,*,*" Margin="6,10,6,6">
+            <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="10" Margin="0,0,0,10">
+              <Button x:Name="ProbeAdaptersButton" Content="重新执行协议探测与诊断" Click="OnProbeAdaptersClick" />
+              <TextBlock Text="仅探测候选路径与协议握手，不读取真实用户会话、不触发登录。" Opacity="0.75" VerticalAlignment="Center" />
+            </StackPanel>
+
+            <Border Grid.Row="1" Padding="10" Margin="0,0,0,10" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="详细识别与协议探测报告" FontWeight="SemiBold" Margin="0,0,0,6" />
+                <ScrollViewer>
+                  <SelectableTextBlock x:Name="ProbeOutputText" Text="正在等待自动识别完成..." FontFamily="Consolas,Menlo,monospace" FontSize="12" TextWrapping="Wrap" />
+                </ScrollViewer>
+              </DockPanel>
+            </Border>
+
+            <Border Grid.Row="2" Padding="10" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="安全运行日志（不含配对码、凭据或指令正文）" FontWeight="SemiBold" Margin="0,0,0,6" />
+                <ListBox x:Name="LogsListBox" />
+              </DockPanel>
+            </Border>
+          </Grid>
+        </TabItem>
+      </TabControl>
+    </Grid>
+  </DockPanel>
+</Window>

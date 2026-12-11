@@ -1,0 +1,73 @@
+# ==============================================================================
+# Agent Remote Control Server systemd 独立服务单元模板
+# ------------------------------------------------------------------------------
+# 目标路径示例：/etc/systemd/system/agent-remote-control.service
+#
+# 说明：
+# - 本文件仅为部署模板，实际部署由 Codex 在另行授权的发布任务中执行。
+# - 采用独立系统账号（arc-server）、独立程序目录（/usr/local/lib/agent-remote-control）
+#   与独立数据目录（/var/lib/agent-remote-control），与现有 OccSim 站点完全隔离。
+# - 仅监听本机回环 127.0.0.1:5080，由独立 Nginx 虚拟站点负责 TLS 终止。
+# ==============================================================================
+
+[Unit]
+Description=Agent Remote Control Server (HTTP Polling Beta)
+Documentation=file:///usr/local/lib/agent-remote-control/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+
+# 独立低权限系统账号与用户组（无登录 shell，不与 OccSim 共用）
+User=arc-server
+Group=arc-server
+
+# 工作目录指向独立 /var/lib 数据根目录；可执行文件通过 /usr/local/lib 软链切换以支持原子回滚
+WorkingDirectory=/var/lib/agent-remote-control
+EnvironmentFile=/etc/agent-remote-control/server.env
+
+# 默认采用自包含发布（self-contained），直接执行 Linux 可执行文件 Server；
+# 若改用框架依赖发布（framework-dependent），确认宿主机已安装 ASP.NET Core 9.0 Runtime
+# 且 /usr/bin/dotnet 路径一致，并将 ExecStart 改为：
+# ExecStart=/usr/bin/dotnet /usr/local/lib/agent-remote-control/current/Server.dll
+ExecStart=/usr/local/lib/agent-remote-control/current/Server
+
+# 优雅停止与故障自恢复（重启频率限制 StartLimit* 已配置于 [Unit]）
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+
+# 标准输出与错误统一交由 systemd journald 管理
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-remote-control
+
+# 资源上限示例（按宿主机实测情况调整，避免挤占 OccSim 资源）
+MemoryMax=256M
+CPUQuota=50%
+LimitNOFILE=4096
+
+# ------------------------------------------------------------------------------
+# 安全沙箱加固（仅开放 /var/lib/agent-remote-control 写权限）
+# ------------------------------------------------------------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadOnlyPaths=/usr/local/lib/agent-remote-control
+ReadWritePaths=/var/lib/agent-remote-control
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

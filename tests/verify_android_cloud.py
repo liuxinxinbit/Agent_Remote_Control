@@ -78,8 +78,11 @@ class Android:
         fields = [node for node in self.nodes() if node["class"] == "android.widget.EditText"]
         self.tap_node(fields[index])
         if fields[index].get("text"):
-            self.adb("shell", "input", "keycombination", "113", "29")
-            self.adb("shell", "input", "keyevent", "KEYCODE_DEL")
+            # Ctrl+A can be lost while the emulator's keyboard is opening.
+            # Move to the end first so a prefilled URL cannot surround the test URL.
+            time.sleep(0.35)
+            self.adb("shell", "input", "keyevent", "KEYCODE_MOVE_END",
+                     *(["KEYCODE_DEL"] * len(fields[index]["text"])))
         self.adb("shell", "input", "text", value.replace(" ", "%s"))
         ime = self.adb("shell", "dumpsys", "input_method")
         if re.search(rb"mInputShown=true|mIsInputViewShown=true", ime):

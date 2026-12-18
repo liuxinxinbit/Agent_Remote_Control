@@ -14,7 +14,27 @@ public sealed record CodexLocalThread(
 
 public sealed record CodexLocalTurn(string? Status, string? LastAnswer, string? ErrorMessage = null,
     bool HasCompletionTime = false, string? Id = null, long? StartedAtUnixSeconds = null);
-public sealed record CodexChatMessage(string Id, string Role, string Text);
+public sealed record CodexChatBlock(
+    string Kind,
+    string? Text = null,
+    string? Title = null,
+    string? Status = null,
+    string? Language = null,
+    string? Command = null,
+    int? ExitCode = null,
+    string? Output = null,
+    string? Diff = null,
+    int? Additions = null,
+    int? Deletions = null);
+
+public sealed record CodexChatMessage(
+    string Id,
+    string Role,
+    string Text,
+    DateTimeOffset? TimestampUtc = null,
+    string? Status = null,
+    IReadOnlyList<CodexChatBlock>? Blocks = null,
+    IReadOnlyList<string>? LocalMediaPaths = null);
 
 public sealed class CodexAppServerAdapter : IAgentAdapter
 {
@@ -366,54 +386,430 @@ public sealed class CodexAppServerAdapter : IAgentAdapter
         var messages = new List<CodexChatMessage>();
         foreach (JsonElement turn in result.GetProperty("data").EnumerateArray().Reverse())
         {
+            string turnId = Text(turn, "id") ?? $"turn-{messages.Count}";
+            string? turnStatus = NormalizeCodexTurnStatus(Text(turn, "status"));
+            DateTimeOffset? turnTimestamp = ReadUnixTimestamp(turn, "completedAt") ?? ReadUnixTimestamp(turn, "startedAt");
+
             string? role = null;
             string? id = null;
             var text = new StringBuilder();
-            foreach (JsonElement item in turn.GetProperty("items").EnumerateArray())
+            var blocks = new List<CodexChatBlock>();
+            var mediaPaths = new List<string>();
+
+            if (turn.TryGetProperty("items", out JsonElement itemsEl) && itemsEl.ValueKind == JsonValueKind.Array)
             {
-                string? type = Text(item, "type");
-                if (type is not ("userMessage" or "agentMessage")) continue;
-                string itemRole = type == "userMessage" ? "user" : "assistant";
-                string? content = itemRole == "user" ? ReadChatInput(item) : Text(item, "text");
-                if (string.IsNullOrWhiteSpace(content)) continue;
-                if (role != itemRole)
+                foreach (JsonElement item in itemsEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    string? type = Text(item, "type");
+                    if (string.IsNullOrWhiteSpace(type)) continue;
+
+                    if (type == "userMessage")
+                    {
+                        var (userText, userMedia) = ReadChatInputDetailed(item);
+                        if (string.IsNullOrWhiteSpace(userText) && userMedia.Count == 0) continue;
+                        if (role != "user")
+                        {
+                            AppendMessage();
+                            role = "user";
+                            id = Text(item, "id") ?? $"{turnId}-{messages.Count}";
+                        }
+                        if (!string.IsNullOrWhiteSpace(userText))
+                        {
+                            if (text.Length > 0) text.AppendLine().AppendLine();
+                            text.Append(userText);
+                            blocks.Add(new CodexChatBlock("markdown", Text: userText));
+                        }
+                        mediaPaths.AddRange(userMedia);
+                        continue;
+                    }
+
+                    // All non-user items belong to the assistant message of this turn.
+                    bool switched = role != "assistant";
+                    if (type == "agentMessage")
+                    {
+                        string? content = CodexProtocolMapper.ExtractAgentMessageText(item);
+                        if (string.IsNullOrWhiteSpace(content)) continue;
+                        if (switched)
+                        {
+                            AppendMessage();
+                            role = "assistant";
+                            id = Text(item, "id") ?? $"{turnId}-{messages.Count}";
+                        }
+                        if (text.Length > 0) text.AppendLine().AppendLine();
+                        text.Append(content);
+                        blocks.Add(new CodexChatBlock("markdown", Text: content));
+                    }
+                    else
+                    {
+                        // Do not attach an assistant's image to the preceding user message.
+                        var itemPaths = new List<string>();
+                        List<CodexChatBlock> extracted = ExtractCodexExecutionBlocks(type, item, itemPaths);
+                        if (extracted.Count == 0) continue;
+                        if (switched)
+                        {
+                            AppendMessage();
+                            role = "assistant";
+                            id = Text(item, "id") ?? $"{turnId}-{messages.Count}";
+                        }
+                        mediaPaths.AddRange(itemPaths);
+                        blocks.AddRange(extracted);
+                    }
+                }
+            }
+
+            string? turnError = CodexProtocolMapper.ExtractErrorMessage(turn);
+            if (!string.IsNullOrWhiteSpace(turnError))
+            {
+                if (role != "assistant")
                 {
                     AppendMessage();
-                    role = itemRole;
-                    id = Text(item, "id") ?? $"{Text(turn, "id")}-{messages.Count}";
+                    role = "assistant";
+                    id = $"{turnId}-error";
                 }
-                if (text.Length > 0) text.AppendLine().AppendLine();
-                text.Append(content);
+                blocks.Add(new CodexChatBlock("notice", Text: turnError, Title: "执行异常", Status: "error"));
+                if (text.Length == 0) text.Append(turnError);
             }
+
             AppendMessage();
 
             void AppendMessage()
             {
-                if (text.Length == 0) return;
-                messages.Add(new CodexChatMessage(id!, role!, text.ToString()));
+                if (role is null || (text.Length == 0 && blocks.Count == 0 && mediaPaths.Count == 0)) return;
+                string fallbackText = text.Length > 0
+                    ? text.ToString()
+                    : BuildFallbackTextFromBlocks(blocks, mediaPaths);
+                messages.Add(new CodexChatMessage(
+                    id!,
+                    role,
+                    fallbackText,
+                    TimestampUtc: turnTimestamp,
+                    Status: role == "assistant" ? turnStatus : null,
+                    Blocks: blocks.Count > 0 ? blocks.ToArray() : null,
+                    LocalMediaPaths: mediaPaths.Count > 0 ? mediaPaths.Distinct(StringComparer.Ordinal).ToArray() : null));
                 text.Clear();
+                blocks.Clear();
+                mediaPaths.Clear();
             }
         }
         return (messages, Text(result, "nextCursor"));
     }
 
-    private static string ReadChatInput(JsonElement item)
+    private static (string Text, List<string> LocalMediaPaths) ReadChatInputDetailed(JsonElement item)
     {
         var text = new StringBuilder();
+        var media = new List<string>();
         if (!item.TryGetProperty("content", out JsonElement content) || content.ValueKind != JsonValueKind.Array)
-            return string.Empty;
+            return (string.Empty, media);
         foreach (JsonElement part in content.EnumerateArray())
         {
             switch (Text(part, "type"))
             {
-                case "text": text.AppendLine(Text(part, "text")); break;
+                case "text":
+                    string? t = Text(part, "text");
+                    if (!string.IsNullOrWhiteSpace(t)) text.AppendLine(t);
+                    break;
                 case "localImage" when Text(part, "path") is { } path:
+                    media.Add(path);
                     text.AppendLine($"[图片](<{path}>)");
                     break;
-                case "image": text.AppendLine("[图片]"); break;
+                case "image":
+                    text.AppendLine("[图片]");
+                    break;
             }
         }
-        return text.ToString().Trim();
+        return (text.ToString().Trim(), media);
+    }
+
+    private static List<CodexChatBlock> ExtractCodexExecutionBlocks(string type, JsonElement item, List<string> mediaPaths)
+    {
+        var result = new List<CodexChatBlock>();
+        switch (type)
+        {
+            case "reasoning":
+            {
+                string? summary = ExtractReasoningText(item);
+                if (!string.IsNullOrWhiteSpace(summary))
+                {
+                    result.Add(new CodexChatBlock("thinking", Text: ClipBlockText(summary, 12_000), Title: "思考过程"));
+                }
+                break;
+            }
+            case "commandExecution":
+            {
+                string command = ExtractCommandText(item);
+                int? exitCode = ReadInt32(item, "exitCode");
+                string? output = Text(item, "aggregatedOutput") ?? Text(item, "output") ?? CombineStreams(item);
+                string status = NormalizeItemStatus(Text(item, "status"), exitCode);
+                if (!string.IsNullOrWhiteSpace(command) || !string.IsNullOrWhiteSpace(output))
+                {
+                    result.Add(new CodexChatBlock(
+                        Kind: "command",
+                        Title: ClipBlockText(command, 140),
+                        Status: status,
+                        Command: ClipBlockText(command, 4_000),
+                        ExitCode: exitCode,
+                        Output: string.IsNullOrWhiteSpace(output) ? null : ClipBlockText(output, 16_000)));
+                }
+                break;
+            }
+            case "fileChange":
+            {
+                string status = NormalizeItemStatus(Text(item, "status"), null);
+                if (item.TryGetProperty("changes", out JsonElement changes) && changes.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement change in changes.EnumerateArray())
+                    {
+                        if (change.ValueKind != JsonValueKind.Object) continue;
+                        string path = Text(change, "path") ?? Text(change, "filePath") ?? "文件变更";
+                        string? diff = Text(change, "diff") ?? Text(change, "patch") ?? Text(change, "unifiedDiff");
+                        (int add, int del) = CountDiffLines(diff);
+                        result.Add(new CodexChatBlock(
+                            Kind: "file_diff",
+                            Title: ClipBlockText(path, 300),
+                            Status: status,
+                            Language: "diff",
+                            Diff: string.IsNullOrWhiteSpace(diff) ? null : ClipBlockText(diff, 16_000),
+                            Additions: add > 0 || diff is not null ? add : null,
+                            Deletions: del > 0 || diff is not null ? del : null));
+                    }
+                }
+                else
+                {
+                    string path = Text(item, "path") ?? Text(item, "filePath") ?? "文件变更";
+                    string? diff = Text(item, "diff") ?? Text(item, "patch");
+                    (int add, int del) = CountDiffLines(diff);
+                    result.Add(new CodexChatBlock(
+                        Kind: "file_diff",
+                        Title: ClipBlockText(path, 300),
+                        Status: status,
+                        Language: "diff",
+                        Diff: string.IsNullOrWhiteSpace(diff) ? null : ClipBlockText(diff, 16_000),
+                        Additions: add > 0 || diff is not null ? add : null,
+                        Deletions: del > 0 || diff is not null ? del : null));
+                }
+                break;
+            }
+            case "mcpToolCall" or "toolCall" or "dynamicToolCall" or "collabToolCall":
+            {
+                string? server = Text(item, "server");
+                string? tool = Text(item, "tool") ?? Text(item, "name") ?? type;
+                string title = string.IsNullOrWhiteSpace(server) ? tool : $"{server}.{tool}";
+                string? args = ExtractRawOrText(item, "arguments") ?? ExtractRawOrText(item, "input");
+                string? output = ExtractToolResultText(item);
+                string status = NormalizeItemStatus(Text(item, "status"), null);
+                result.Add(new CodexChatBlock(
+                    Kind: "tool_call",
+                    Title: ClipBlockText(title, 200),
+                    Status: status,
+                    Command: string.IsNullOrWhiteSpace(args) ? null : ClipBlockText(args, 2_000),
+                    Output: string.IsNullOrWhiteSpace(output) ? null : ClipBlockText(output, 8_000)));
+                break;
+            }
+            case "webSearch":
+            {
+                string query = Text(item, "query") ?? ExtractRawOrText(item, "action") ?? "网页搜索";
+                result.Add(new CodexChatBlock(
+                    Kind: "tool_call",
+                    Title: "Web Search",
+                    Status: NormalizeItemStatus(Text(item, "status"), null),
+                    Command: ClipBlockText(query, 500)));
+                break;
+            }
+            case "imageGeneration" or "imageView":
+            {
+                string? path = Text(item, "path") ?? Text(item, "outputPath") ?? Text(item, "filePath");
+                if (!string.IsNullOrWhiteSpace(path)) mediaPaths.Add(path);
+                result.Add(new CodexChatBlock(
+                    Kind: "tool_call",
+                    Title: type == "imageView" ? "查看图片" : "生成图片",
+                    Status: NormalizeItemStatus(Text(item, "status"), null),
+                    Command: path is null ? null : ClipBlockText(path, 300)));
+                break;
+            }
+            case "plan":
+            {
+                string? planText = Text(item, "text") ?? ExtractRawOrText(item, "steps");
+                if (!string.IsNullOrWhiteSpace(planText))
+                {
+                    result.Add(new CodexChatBlock("notice", Text: ClipBlockText(planText, 8_000), Title: "执行计划", Status: "info"));
+                }
+                break;
+            }
+        }
+        return result;
+    }
+
+    private static string? ExtractReasoningText(JsonElement item)
+    {
+        var sb = new StringBuilder();
+        if (item.TryGetProperty("summary", out JsonElement summary))
+        {
+            AppendStringOrArray(sb, summary);
+        }
+        if (sb.Length == 0 && item.TryGetProperty("content", out JsonElement content))
+        {
+            AppendStringOrArray(sb, content);
+        }
+        if (sb.Length == 0 && Text(item, "text") is { } text)
+        {
+            sb.Append(text);
+        }
+        return sb.Length > 0 ? sb.ToString().Trim() : null;
+    }
+
+    private static void AppendStringOrArray(StringBuilder sb, JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.String)
+        {
+            string? val = element.GetString();
+            if (!string.IsNullOrWhiteSpace(val)) sb.AppendLine(val);
+            return;
+        }
+        if (element.ValueKind != JsonValueKind.Array) return;
+        foreach (JsonElement part in element.EnumerateArray())
+        {
+            if (part.ValueKind == JsonValueKind.String)
+            {
+                string? val = part.GetString();
+                if (!string.IsNullOrWhiteSpace(val)) sb.AppendLine(val);
+            }
+            else if (part.ValueKind == JsonValueKind.Object)
+            {
+                string? val = Text(part, "text") ?? Text(part, "summary");
+                if (!string.IsNullOrWhiteSpace(val)) sb.AppendLine(val);
+            }
+        }
+    }
+
+    private static string ExtractCommandText(JsonElement item)
+    {
+        if (item.TryGetProperty("command", out JsonElement cmd))
+        {
+            if (cmd.ValueKind == JsonValueKind.String) return cmd.GetString() ?? string.Empty;
+            if (cmd.ValueKind == JsonValueKind.Array)
+            {
+                return string.Join(' ', cmd.EnumerateArray()
+                    .Where(e => e.ValueKind == JsonValueKind.String)
+                    .Select(e => e.GetString()));
+            }
+        }
+        return Text(item, "commandText") ?? string.Empty;
+    }
+
+    private static string? CombineStreams(JsonElement item)
+    {
+        string? stdout = Text(item, "stdout");
+        string? stderr = Text(item, "stderr");
+        if (string.IsNullOrWhiteSpace(stdout)) return stderr;
+        if (string.IsNullOrWhiteSpace(stderr)) return stdout;
+        return stdout + "\n" + stderr;
+    }
+
+    private static string? ExtractRawOrText(JsonElement item, string property)
+    {
+        if (!item.TryGetProperty(property, out JsonElement el) || el.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+            return null;
+        return el.ValueKind == JsonValueKind.String ? el.GetString() : el.GetRawText();
+    }
+
+    private static string? ExtractToolResultText(JsonElement item)
+    {
+        if (Text(item, "error") is { } err) return err;
+        if (item.TryGetProperty("error", out JsonElement errEl) && errEl.ValueKind == JsonValueKind.Object)
+            return Text(errEl, "message") ?? errEl.GetRawText();
+        if (item.TryGetProperty("result", out JsonElement resEl))
+        {
+            if (resEl.ValueKind == JsonValueKind.String) return resEl.GetString();
+            if (resEl.ValueKind == JsonValueKind.Object && resEl.TryGetProperty("content", out JsonElement content))
+            {
+                var sb = new StringBuilder();
+                AppendStringOrArray(sb, content);
+                if (sb.Length > 0) return sb.ToString().Trim();
+            }
+            if (resEl.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                return resEl.GetRawText();
+        }
+        return Text(item, "output");
+    }
+
+    private static (int Additions, int Deletions) CountDiffLines(string? diff)
+    {
+        if (string.IsNullOrEmpty(diff)) return (0, 0);
+        int add = 0, del = 0;
+        foreach (ReadOnlySpan<char> line in diff.AsSpan().EnumerateLines())
+        {
+            if (line.StartsWith("+++") || line.StartsWith("---")) continue;
+            if (line.StartsWith("+")) add++;
+            else if (line.StartsWith("-")) del++;
+        }
+        return (add, del);
+    }
+
+    private static string BuildFallbackTextFromBlocks(IReadOnlyList<CodexChatBlock> blocks, IReadOnlyList<string> mediaPaths)
+    {
+        var sb = new StringBuilder();
+        foreach (CodexChatBlock b in blocks)
+        {
+            string? snippet = b.Kind switch
+            {
+                "command" => $"$ {b.Command}",
+                "file_diff" => $"修改文件: {b.Title}",
+                "tool_call" => $"调用工具: {b.Title}",
+                "thinking" => b.Text,
+                "notice" => b.Text,
+                _ => b.Text
+            };
+            if (!string.IsNullOrWhiteSpace(snippet))
+            {
+                if (sb.Length > 0) sb.AppendLine();
+                sb.Append(snippet);
+            }
+        }
+        if (sb.Length == 0 && mediaPaths.Count > 0) sb.Append($"[附件 x{mediaPaths.Count}]");
+        return sb.Length > 0 ? ClipBlockText(sb.ToString(), 4_000) : "（无文本输出）";
+    }
+
+    private static string? NormalizeCodexTurnStatus(string? raw) => raw?.Trim().ToLowerInvariant() switch
+    {
+        "inprogress" or "in_progress" or "running" => "running",
+        "completed" => "completed",
+        "failed" => "failed",
+        "interrupted" or "cancelled" or "canceled" => "interrupted",
+        _ => null
+    };
+
+    private static string NormalizeItemStatus(string? raw, int? exitCode)
+    {
+        if (exitCode is not null) return exitCode == 0 ? "success" : "error";
+        return raw?.Trim().ToLowerInvariant() switch
+        {
+            "inprogress" or "in_progress" or "running" or "pending" => "running",
+            "failed" or "error" or "declined" => "error",
+            _ => "success"
+        };
+    }
+
+    private static DateTimeOffset? ReadUnixTimestamp(JsonElement el, string name) =>
+        el.TryGetProperty(name, out JsonElement val) && val.ValueKind == JsonValueKind.Number && val.TryGetInt64(out long sec) && sec > 0
+            ? DateTimeOffset.FromUnixTimeSeconds(sec)
+            : null;
+
+    private static int? ReadInt32(JsonElement el, string name) =>
+        el.TryGetProperty(name, out JsonElement val) && val.ValueKind == JsonValueKind.Number && val.TryGetInt32(out int num)
+            ? num
+            : null;
+
+    private static string ClipBlockText(string value, int limit)
+    {
+        if (value.Length <= limit) return value;
+        const string notice = "\n…（输出较长，已省略部分内容）";
+        int head = Math.Max(64, (limit - notice.Length) / 2);
+        int tail = Math.Max(64, limit - notice.Length - head);
+        if (char.IsHighSurrogate(value[head - 1])) head--;
+        int tailStart = value.Length - tail;
+        if (char.IsLowSurrogate(value[tailStart])) tailStart++;
+        return value[..head] + notice + "\n" + value[tailStart..];
     }
 
     private Task<JsonElement> ReadLocalTurnPageAsync(string threadId, int limit, string? cursor,

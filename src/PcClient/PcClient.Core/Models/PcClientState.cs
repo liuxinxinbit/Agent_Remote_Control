@@ -31,6 +31,8 @@ public sealed class PcClientState
 
     public string AntigravityExecutablePath { get; set; } = "agy";
 
+    public string? SpeechCliCommand { get; set; }
+
     public int PollIntervalSeconds { get; set; } = 2;
 
     public bool RemoteCommandsPaused { get; set; }

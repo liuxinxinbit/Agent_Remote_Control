@@ -1,6 +1,7 @@
 """Exercise desktop Codex status reconciliation using an isolated app-server and projection."""
 
 import argparse
+from base64 import b64decode
 from contextlib import closing
 import json
 import os
@@ -8,7 +9,10 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
-from time import time
+from time import sleep, time
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request
 
 from verify_accounts import Fixture
 
@@ -35,6 +39,35 @@ while (Console.ReadLine() is { } line)
     Console.WriteLine(JsonSerializer.Serialize(new { id, result }));
 }
 """
+
+
+def verify_desktop_results(fixture, owner, pc, session, expected):
+    route = f"/v1/pcs/{pc}/sessions/{quote(session, safe='')}/history"
+    for _ in range(30):
+        page = fixture.request("GET", route, owner)
+        if page["status"] != "pending":
+            break
+        sleep(0.4)
+    assert page["status"] == "ready", page["status"]
+    blocks = [b for m in page["messages"] for b in m.get("blocks", [])]
+    assert any(b["kind"] == "notice" for b in blocks), "Expected older steps to be collapsed"
+    assert any(b["kind"] == "markdown" and "Final result" in b["text"] for b in blocks)
+    refs = [b["media"] for b in blocks if b["kind"] == "media"]
+    assert [item["fileName"] for item in refs] == list(expected), refs
+    for item in refs:
+        url = fixture.address + f"/v1/pcs/{pc}/media/{item['mediaId']}"
+        req = Request(url, headers={"Authorization": "Bearer " + owner})
+        for attempt in range(30):
+            try:
+                with fixture.opener.open(req, timeout=8) as response:
+                    assert response.read() == expected[item["fileName"]]
+                break
+            except HTTPError as exc:
+                if exc.code != 404 or attempt == 29:
+                    raise
+                exc.close()
+                sleep(0.3)
+    print("PASS long desktop history, mixed attachment ordering, file contents and workspace isolation")
 
 
 def verify(server, pc_cli):
@@ -84,6 +117,25 @@ def verify(server, pc_cli):
                                         now if local_status == "completed" else None, 1))
             projection.commit()
 
+        workspace = root / "workspace"
+        outputs = workspace / "artifacts"
+        outputs.mkdir(parents=True)
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        expected = {"first.png": png, "second.png": png, "last.png": png}
+        for filename, content in expected.items():
+            (outputs / filename).write_bytes(content)
+        (root / "outside.png").write_bytes(png)
+        next(t for t in threads if t["id"] == "finished")["cwd"] = str(workspace)
+        steps = [{"type": "commandExecution", "id": f"cmd-{i}", "command": "echo OK",
+                  "exitCode": 0, "aggregatedOutput": "OK"} for i in range(72)]
+        turns["finished"]["items"] = [
+            {"type": "userMessage", "id": "ask", "content": [{"type": "text", "text": "Run checks"}]},
+            *steps,
+            {"type": "imageView", "id": "unrelated", "path": str(root / "outside.png")},
+            {"type": "agentMessage", "id": "reply",
+             "text": "## Final result\nartifacts/first.png\n[Next](artifacts/second.png)\n"
+                     "![Last](artifacts/last.png)\nartifacts/first.png\n../outside.png"},
+        ]
         path = root / "fixture.json"
         path.write_text(json.dumps({"threads": threads, "turns": turns}), encoding="utf-8")
         env = os.environ | {"CODEX_HOME": str(home), "ARC_CODEX_STATUS_FIXTURE": str(path), "NO_PROXY": "127.0.0.1"}
@@ -98,6 +150,7 @@ def verify(server, pc_cli):
 
             cli("pair", "--server", fixture.address, "--invite", fixture.invite(owner))
             cli("config", "--codex-exe", str(exe))
+            cli("workspace", "add", "--provider", "codex", "--path", str(workspace), "--id", "media-check")
             cli("sync-once")
             pc = fixture.devices(owner)[0]["pcId"]
             rows = fixture.request("GET", f"/v1/pcs/{pc}/snapshot", owner)["sessions"]
@@ -105,6 +158,14 @@ def verify(server, pc_cli):
                         if row["provider"] == "codex"}
             assert observed == {key: case[0] for key, case in cases.items()}, observed
             print("PASS running Codex projection, stale snapshot, genuine terminal results, and rollout fallback")
+            session = next(row["sessionId"] for row in rows if row["sessionId"] == "native-codex:finished")
+            with subprocess.Popen(["dotnet", str(pc_cli), "run", "--skip-discover", "--paused", *state],
+                                  env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as worker:
+                try:
+                    verify_desktop_results(fixture, owner, pc, session, expected)
+                finally:
+                    worker.terminate()
+                    worker.wait(timeout=10)
 
 
 if __name__ == "__main__":

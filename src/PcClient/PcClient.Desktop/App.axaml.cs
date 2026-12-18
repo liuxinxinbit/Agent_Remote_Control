@@ -25,10 +25,18 @@ public partial class App : Application
             var runtime = new PcClientRuntime(options.StateDirectory);
             var startupCts = new CancellationTokenSource();
             var window = new MainWindow(runtime, options, () => desktop.Shutdown());
-            desktop.MainWindow = window;
             TrayIcon? trayIcon = !options.DisableBackgroundLoop && OperatingSystem.IsWindows()
                 ? CreateWindowsTrayIcon(window, () => desktop.Shutdown())
                 : null;
+            if (options.StartInTray && runtime.IsPaired && trayIcon is not null)
+            {
+                // Avalonia shows MainWindow on startup. Assign it only on the first user-initiated open.
+                window.Opened += (_, _) => desktop.MainWindow ??= window;
+            }
+            else
+            {
+                desktop.MainWindow = window;
+            }
 
             Program.SingleInstanceGuard?.SetActivationHandler(() =>
                 Dispatcher.UIThread.Post(() => RestoreWindow(window)));

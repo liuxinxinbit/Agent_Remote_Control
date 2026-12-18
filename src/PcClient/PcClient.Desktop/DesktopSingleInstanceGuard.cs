@@ -34,7 +34,7 @@ internal sealed class DesktopSingleInstanceGuard : IDisposable
 
     public bool IsPrimaryInstance { get; }
 
-    public static DesktopSingleInstanceGuard TryAcquire(string resolvedStateDirectory)
+    public static DesktopSingleInstanceGuard TryAcquire(string resolvedStateDirectory, bool activateExisting = true)
     {
         string instanceKey = ComputeInstanceKey(resolvedStateDirectory);
         string mutexName = OperatingSystem.IsWindows()
@@ -47,7 +47,10 @@ internal sealed class DesktopSingleInstanceGuard : IDisposable
         if (!createdNew)
         {
             mutex.Dispose();
-            TrySignalPrimary(pipeName);
+            if (activateExisting)
+            {
+                TrySignalPrimary(pipeName);
+            }
             return new DesktopSingleInstanceGuard(null, pipeName, isPrimary: false);
         }
 

@@ -5,7 +5,8 @@ namespace PcClient.Desktop;
 
 public sealed record DesktopLaunchOptions(
     string? StateDirectory,
-    bool DisableBackgroundLoop);
+    bool DisableBackgroundLoop,
+    bool StartInTray = false);
 
 internal static class Program
 {
@@ -19,7 +20,8 @@ internal static class Program
         LaunchOptions = ParseArgs(args);
 
         string resolvedStateDir = PcClientRuntime.ResolveStateDirectory(LaunchOptions.StateDirectory);
-        using DesktopSingleInstanceGuard singleInstance = DesktopSingleInstanceGuard.TryAcquire(resolvedStateDir);
+        using DesktopSingleInstanceGuard singleInstance = DesktopSingleInstanceGuard.TryAcquire(
+            resolvedStateDir, activateExisting: !LaunchOptions.StartInTray);
         if (!singleInstance.IsPrimaryInstance)
         {
             return;
@@ -46,6 +48,7 @@ internal static class Program
     {
         string? stateDir = null;
         bool noBackground = false;
+        bool tray = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -54,12 +57,16 @@ internal static class Program
             {
                 noBackground = true;
             }
+            else if (string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))
+            {
+                tray = true;
+            }
             else if (string.Equals(arg, "--state-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
                 stateDir = args[++i];
             }
         }
 
-        return new DesktopLaunchOptions(stateDir, noBackground);
+        return new DesktopLaunchOptions(stateDir, noBackground, tray && OperatingSystem.IsWindows() && !noBackground);
     }
 }

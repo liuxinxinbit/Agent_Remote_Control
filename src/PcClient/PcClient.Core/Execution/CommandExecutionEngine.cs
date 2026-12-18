@@ -22,7 +22,7 @@ internal sealed partial class CommandExecutionEngine
     private readonly Func<CancellationToken, Task> _triggerSnapshotSyncAsync;
     private readonly Action<string, string, string> _log;
     private readonly DesktopSessionMonitor _desktopMonitor;
-    private readonly ResultMediaUploader _resultMediaUploader;
+    private readonly Func<string, string, PcCommandDto, AuthorizedWorkspace, string, CancellationToken, Task> _queueResultMedia;
     private readonly Dictionary<string, DateTimeOffset> _desktopWriterRetryAfter = new(StringComparer.Ordinal);
 
     public CommandExecutionEngine(
@@ -31,7 +31,8 @@ internal sealed partial class CommandExecutionEngine
         AdapterSessionHost adapterHost,
         Func<CancellationToken, Task> triggerSnapshotSyncAsync,
         Action<string, string, string> log,
-        DesktopSessionMonitor desktopMonitor)
+        DesktopSessionMonitor desktopMonitor,
+        Func<string, string, PcCommandDto, AuthorizedWorkspace, string, CancellationToken, Task> queueResultMedia)
     {
         _stateStore = stateStore;
         _apiClient = apiClient;
@@ -39,7 +40,7 @@ internal sealed partial class CommandExecutionEngine
         _triggerSnapshotSyncAsync = triggerSnapshotSyncAsync;
         _log = log;
         _desktopMonitor = desktopMonitor;
-        _resultMediaUploader = new ResultMediaUploader(apiClient, log);
+        _queueResultMedia = queueResultMedia;
     }
 
     /// <summary>
@@ -334,12 +335,6 @@ internal sealed partial class CommandExecutionEngine
                 ? Truncate(output.FinalText, MaxLastTextLength)
                 : output.ErrorMessage;
 
-            if (succeeded)
-            {
-                await _resultMediaUploader.UploadAsync(serverBaseUrl, bearerToken, command, workspace, output.FinalText, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
             _stateStore.Update(state =>
             {
                 DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -368,6 +363,12 @@ internal sealed partial class CommandExecutionEngine
                     entry.UpdatedAtUtc = now;
                 }
             });
+
+            if (succeeded)
+            {
+                await _queueResultMedia(serverBaseUrl, bearerToken, command, workspace, output.FinalText, cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             _log(succeeded ? "INFO" : "WARN", "Command",
                 $"Command '{command.CommandId}' finished locally with status '{(succeeded ? "completed" : "failed")}'.");
@@ -671,7 +672,7 @@ internal sealed partial class CommandExecutionEngine
                 if (existingSession.NativeWorkspacePath is { } nativeDirectory && !FullDeviceWorkspace.IsReservedId(workspace.WorkspaceId) &&
                     !DesktopSessionMonitor.PathsMatch(workspace.AbsolutePath, nativeDirectory))
                 {
-                    return (false, "The Codex desktop session directory is not authorized for this workspace.", true, null, existingSession, null);
+                    return (false, "The desktop session directory is not authorized for this workspace.", true, null, existingSession, null);
                 }
 
                 if (!Directory.Exists(workspace.AbsolutePath))

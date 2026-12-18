@@ -41,7 +41,7 @@ public sealed class ServerApiClient : IDisposable
     private readonly bool _ownsHttpClient;
     private readonly HttpClient _mediaHttpClient = new(new HttpClientHandler { AllowAutoRedirect = false })
     {
-        Timeout = TimeSpan.FromMinutes(2)
+        Timeout = TimeSpan.FromMinutes(10)
     };
 
     public ServerApiClient(HttpClient? httpClient = null)
@@ -174,6 +174,37 @@ public sealed class ServerApiClient : IDisposable
     {
         using var request = CreateAuthenticatedRequest(HttpMethod.Put, $"{serverUrl}/v1/pc/history-requests/{requestId:D}", token);
         request.Content = JsonContent.Create(page, options: SnapshotJsonOptions);
+        await SendNoContentOrJsonAsync(request, cancellationToken).ConfigureAwait(false);
+    }
+
+    private sealed record PendingSpeechRead(SpeechReadRequest? Request);
+
+    public async Task<SpeechReadRequest?> TakeSpeechRequestAsync(
+        string serverUrl, string token, CancellationToken cancellationToken, bool waitForChange = false)
+    {
+        string wait = waitForChange ? "?waitSeconds=12" : "";
+        using var request = CreateAuthenticatedRequest(HttpMethod.Get, $"{serverUrl}/v1/pc/speech-requests{wait}", token);
+        return (await SendJsonAsync<PendingSpeechRead>(request, cancellationToken).ConfigureAwait(false)).Request;
+    }
+
+    public async Task<byte[]> GetSpeechAudioAsync(
+        string serverUrl, string token, Guid requestId, CancellationToken cancellationToken)
+    {
+        using var request = CreateAuthenticatedRequest(HttpMethod.Get, $"{serverUrl}/v1/pc/speech-requests/{requestId:D}/audio", token);
+        using HttpResponseMessage response = await SendCoreAsync(request, cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            throw BuildApiException(response.StatusCode, body);
+        }
+        return await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task SubmitSpeechResultAsync(
+        string serverUrl, string token, Guid requestId, SpeechTranscribeResult result, CancellationToken cancellationToken)
+    {
+        using var request = CreateAuthenticatedRequest(HttpMethod.Put, $"{serverUrl}/v1/pc/speech-requests/{requestId:D}", token);
+        request.Content = JsonContent.Create(result, options: SnapshotJsonOptions);
         await SendNoContentOrJsonAsync(request, cancellationToken).ConfigureAwait(false);
     }
 

@@ -13,6 +13,7 @@
     <Compile Include="../../Contracts/ConversationHistory.cs" Link="Models/ConversationHistory.cs" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="9.0.0" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.0" />
+    <PackageReference Include="SkiaSharp" Version="2.88.9" />
   </ItemGroup>
 
   <ItemGroup>

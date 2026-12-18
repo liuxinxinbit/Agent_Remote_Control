@@ -333,6 +333,54 @@ class ApiClient(
         }
     }
 
+    suspend fun transcribeSpeech(
+        baseUrl: String,
+        bearerToken: String,
+        pcId: String,
+        audioBytes: ByteArray,
+        contentType: String = "audio/mp4",
+        language: String = "zh"
+    ): ApiResult<SpeechTranscribeResponse> {
+        val url = "${baseUrl.trim().trimEnd('/')}/v1/pcs/${encodePathSegment(pcId)}/speech/transcribe?language=${encodePathSegment(language)}"
+        val mediaType = contentType.toMediaType()
+        val request = Request.Builder()
+            .url(url)
+            .post(audioBytes.toRequestBody(mediaType))
+            .header("Authorization", "Bearer $bearerToken")
+            .header("Accept", "application/json")
+            .build()
+        val speechClient = noRedirectHttpClient.newBuilder()
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+        return try {
+            speechClient.newCall(request).decodeResponse { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@decodeResponse parseHttpError(response.code, rawBody)
+                }
+                val parsed = json.decodeFromString<SpeechTranscribeResponse>(rawBody)
+                ApiResult.Success(parsed, response.code)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            networkError(e)
+        } catch (e: Exception) {
+            unexpectedError(e)
+        }
+    }
+
+    suspend fun pollSpeechTranscription(
+        baseUrl: String,
+        bearerToken: String,
+        pcId: String,
+        requestId: String
+    ): ApiResult<SpeechTranscribeResponse> {
+        val url = "${baseUrl.trim().trimEnd('/')}/v1/pcs/${encodePathSegment(pcId)}/speech/transcribe/${encodePathSegment(requestId)}"
+        return executeGet(url, bearerToken = bearerToken)
+    }
+
     private fun encodePathSegment(segment: String): String =
         URLEncoder.encode(segment, Charsets.UTF_8.name()).replace("+", "%20")
 

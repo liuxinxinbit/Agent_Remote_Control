@@ -50,6 +50,14 @@ dotnet run --project src/PcClient/PcClient.Desktop/PcClient.Desktop.csproj
 3. **Allow remote tasks.** On the PC, use Quick Authorize (「一键授权」) under Remote Task Permissions (「远程任务权限」) for detected Codex workspaces. To authorize a specific folder for either tool, open Advanced (「高级」) → Workspace and Security Permissions (「工作区与安全授权」). Enable full-device access (「整机授权」) if tasks need access outside those workspaces. Closing the window can leave the PC client syncing in the background.
 4. **Browse conversations and send tasks.** Select a computer on your phone. Open Conversations (「对话」) to search by title or filter by Codex or Antigravity. Open a conversation to read its history, view images or videos, or send a follow-up. Use New Task (「新建任务」) to start separate work. Open Tasks (「任务」) to see command results and unsent drafts.
 
+## Voice commands and desktop results
+
+Open a conversation or start a new task. Tap the microphone, dictate the instruction, then check the editable text before sending. In an existing conversation, the send button continues the selected session. Confirm the computer and project before sending. If you use a single authorized Antigravity folder, its path must match the desktop project. A project with multiple roots may require a separate workspace selection.
+
+- **Phone recognition (本机语音)** uses the Android speech service. If the device has no compatible recognizer, select **PC recognition (电脑高精度)**. Allow microphone access, tap the microphone again to stop recording, and wait for the transcript. Cancel recording to discard the clip. Cancel transcription to stop waiting for the result.
+- **PC recognition** relays the audio through your ARC server to the selected online computer. The server holds pending audio in memory. Use a local recognition command under Advanced on the PC or set `ARC_SPEECH_CMD`. For example, `whisper-cli -m "/path/to/ggml-small.bin" -l {language} -f {input} --no-timestamps` needs a local model and FFmpeg for conversion. If no CLI is detected, ARC can use Python with `faster-whisper` and a compatible model already in the Hugging Face cache. The Android client currently requests Chinese transcription.
+- **Desktop output** can include formatted text, code, tables, commands, exit codes, and file changes when available. Tap an attachment to zoom in or play a video. The viewer also has save and share controls. Keep the PC online while ARC reads files. FFmpeg enables video posters. The default per-file limit is 256 MiB and the server quota applies across attachments.
+
 ## Build
 
 ### PC and server
@@ -90,7 +98,7 @@ Set `ARC_DEFAULT_SERVER_URL` before starting the PC client or before building An
 ## Data and runtime behavior
 
 - **Accounts and devices.** Each account can access its own devices and revoke a device's credentials by removing it. The server stores salted password hashes. The phone and PC use separate device credentials.
-- **History and attachments.** The online PC reads conversation history and attachments on demand. Android previews PNG, JPEG, and WebP images and plays MP4 and WebM videos, subject to file-size limits and device codec support. Archived desktop conversations are hidden.
+- **History and attachments.** The online PC reads conversation history and attachments on demand. Android previews PNG, JPEG, GIF, and WebP images and plays MP4 and WebM videos, subject to file-size limits and device codec support. Archived desktop conversations are hidden.
 - **Task status and commands.** Updates depend on the PC client running and on the status available from the local tool. Resuming a desktop conversation depends on the tool version, its original workspace, and granted permissions. The Android app syncs updates while in the foreground.
 - **Deployment and data.** ARC uses a dedicated systemd service, database directory, and virtual host. Keep runtime configuration, credentials, databases, logs, signing keys, and deployment records on your own computer or server.
 
@@ -103,6 +111,7 @@ python tests/verify_accounts.py src/Server/bin/Debug/net9.0/Server.dll
 python tests/verify_transport.py src/Server/bin/Debug/net9.0/Server.dll
 python tests/verify_conversation_history.py src/Server/bin/Debug/net9.0/Server.dll
 python tests/verify_result_media.py src/Server/bin/Debug/net9.0/Server.dll
+python tests/verify_voice_rich_media.py src/Server/bin/Debug/net9.0/Server.dll
 python tests/verify_pc_heartbeat.py src/PcClient/PcClient.Cli/bin/Debug/net9.0/PcClient.Cli.dll
 python tests/verify_antigravity_run_state.py
 python tests/verify_codex_conversation_activity.py src/Server/bin/Debug/net9.0/Server.dll src/PcClient/PcClient.Cli/bin/Debug/net9.0/PcClient.Cli.dll

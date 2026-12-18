@@ -15,6 +15,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -24,6 +26,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -43,12 +46,20 @@ import com.agentremotecontrol.app.data.CommandAction
 import com.agentremotecontrol.app.data.WorkspaceDto
 import com.agentremotecontrol.app.data.pcShortCode
 import com.agentremotecontrol.app.ui.theme.StatusColors
+import com.agentremotecontrol.app.ui.voice.VoiceEngineMode
+import com.agentremotecontrol.app.ui.voice.rememberVoiceInputSession
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CommandComposerDialog(
     state: ComposerState,
     availableWorkspaces: List<WorkspaceDto>,
+    voiceMode: VoiceEngineMode,
+    isTranscribingVoice: Boolean,
+    onCancelTranscription: () -> Unit,
+    onSelectVoiceMode: (VoiceEngineMode) -> Unit,
+    onTranscribeAudioOnPc: (String, ByteArray, String, (String) -> Unit) -> Unit,
+    onNotice: (String) -> Unit,
     onSelectWorkspace: (WorkspaceDto) -> Unit,
     onSelectProvider: (String) -> Unit,
     onTextChange: (String) -> Unit,
@@ -58,6 +69,20 @@ fun CommandComposerDialog(
     onDismiss: () -> Unit
 ) {
     if (!state.visible) return
+
+    val appendSpoken: (String) -> Unit = { spoken ->
+        val next = if (state.text.isBlank()) spoken else "${state.text.trimEnd()}\n$spoken"
+        onTextChange(next)
+    }
+    val voiceSession = rememberVoiceInputSession(
+        isTranscribingOnPc = isTranscribingVoice,
+        onTextRecognized = appendSpoken,
+        onPcAudioCaptured = { bytes, mime ->
+            onTranscribeAudioOnPc(state.pcId, bytes, mime, appendSpoken)
+        },
+        onNotice = onNotice
+    )
+    val voiceState = voiceSession.state
 
     val shortCode = pcShortCode(state.pcId)
     val isStart = state.action == CommandAction.START
@@ -179,18 +204,63 @@ fun CommandComposerDialog(
                     }
                 }
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    VoiceEngineMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = voiceMode == mode,
+                            enabled = !voiceState.isRecording && !voiceState.isTranscribing,
+                            onClick = { onSelectVoiceMode(mode) },
+                            label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+
                 OutlinedTextField(
                     value = state.text,
                     onValueChange = onTextChange,
-                    label = { Text(if (isStart) "任务指令内容" else "追问或后续指令") },
-                    placeholder = { Text("输入要交给目标电脑执行的提示词...") },
+                    label = { Text(if (isStart) "任务指令内容（支持语音输入）" else "追问或后续指令（支持语音输入）") },
+                    placeholder = { Text("输入或点击右侧麦克风口述要交给目标电脑执行的提示词...") },
+                    trailingIcon = {
+                        when {
+                            voiceState.isTranscribing -> {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            }
+                            voiceState.isRecording -> {
+                                IconButton(onClick = { voiceSession.finishCapture() }) {
+                                    Icon(Icons.Default.Stop, contentDescription = "结束录音", tint = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                            else -> {
+                                IconButton(onClick = { voiceSession.toggleCapture(voiceMode) }) {
+                                    Icon(Icons.Default.Mic, contentDescription = "语音输入", tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    },
                     minLines = 4,
                     maxLines = 8,
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                if (voiceState.isRecording) {
+                    Text(
+                        text = "正在录音 (${voiceState.elapsedSeconds}s)… 点击红色停止按钮发送给电脑高精度转写",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                } else if (voiceState.isTranscribing) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("电脑正在转写语音…", modifier = Modifier.weight(1f))
+                        TextButton(onClick = onCancelTranscription) { Text("取消转写") }
+                    }
+                }
+
                 Text(
-                    text = "幂等指令号：${state.commandId.take(12)}…（离线或失败会自动保留草稿）",
+                    text = "发送失败或离线时自动保留草稿",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -222,7 +292,7 @@ fun CommandComposerDialog(
 
                     Button(
                         onClick = onRequestConfirm,
-                        enabled = !state.isSubmitting,
+                        enabled = !state.isSubmitting && !voiceState.isRecording && !voiceState.isTranscribing,
                         modifier = Modifier
                             .weight(1.3f)
                             .height(48.dp)

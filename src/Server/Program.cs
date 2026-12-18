@@ -35,7 +35,7 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 var store = new SqliteStore(serverOptions.DatabasePath);
 store.Initialize();
 
-var mediaStore = new MediaStore(store.DatabaseFullPath);
+var mediaStore = new MediaStore(store.DatabaseFullPath, serverOptions.MaxStoredMediaBytes);
 
 var loginRateLimiter = new LoginRateLimiter(
     windowSeconds: serverOptions.LoginRateLimitWindowSeconds,
@@ -47,6 +47,7 @@ builder.Services.AddSingleton(store);
 builder.Services.AddSingleton(mediaStore);
 builder.Services.AddSingleton(loginRateLimiter);
 builder.Services.AddSingleton<ConversationReads>();
+builder.Services.AddSingleton<SpeechTranscriptions>();
 builder.Services.AddSingleton<PcQueueSignals>();
 
 WebApplication app = builder.Build();
@@ -419,6 +420,7 @@ app.MapDelete("/v1/pcs/{pcId}", (string pcId, HttpRequest request, SqliteStore d
     string normalizedPcId = parsedPcId.ToString("D");
     signals.Notify(normalizedPcId, PcQueue.Commands);
     signals.Notify(normalizedPcId, PcQueue.History);
+    signals.Notify(normalizedPcId, PcQueue.Speech);
     return Results.NoContent();
 });
 
@@ -479,20 +481,134 @@ app.MapGet("/v1/pc/history-requests", (int? waitSeconds, HttpRequest request, Sq
     PcQueueSignals signals) => PollPcQueueAsync(request, db, signals, PcQueue.History, waitSeconds,
         pc => reads.Take(pc.PcId!, pc.UserId), work => work is not null, work => Results.Ok(new { request = work })));
 
-app.MapPut("/v1/pc/history-requests/{id:guid}", async (Guid id, HttpRequest request, SqliteStore db, ConversationReads reads) =>
+app.MapPut("/v1/pc/history-requests/{id:guid}", async (
+    Guid id, HttpRequest request, SqliteStore db, ConversationReads reads, ServerOptions options) =>
 {
     (AuthenticatedDevice? pc, IResult? authError) = BearerAuthHelper.Authenticate(request, db, DeviceRole.Pc);
     if (authError is not null) return authError;
+    int maxHistoryBytes = Math.Max(768 * 1024, options.MaxHistoryBodyBytes);
     (bool ok, ConversationPage? page, IResult? parseError) =
-        await ReadBoundedJsonAsync<ConversationPage>(request, requestJsonOptions, 768 * 1024);
+        await ReadBoundedJsonAsync<ConversationPage>(request, requestJsonOptions, maxHistoryBytes);
     if (!ok) return parseError!;
-    if (page is null || page.Status is not ("ready" or "unavailable") || page.NextCursor is { Length: > 512 } ||
-        page.Messages is null || page.Messages.Count > 96 || page.Messages.Any(m =>
-            m is null || string.IsNullOrEmpty(m.Id) || m.Id.Length > 256 || m.Role is not ("user" or "assistant") ||
-            string.IsNullOrWhiteSpace(m.Text) || m.Text.Length > 48_000))
+    if (!IsValidConversationPage(page))
         return BadRequest("invalid_request", "Invalid conversation history page.");
 
-    return reads.Complete(pc!.PcId!, pc.UserId, id, page) ? Results.NoContent() : Results.NotFound();
+    return reads.Complete(pc!.PcId!, pc.UserId, id, page!) ? Results.NoContent() : Results.NotFound();
+});
+
+// POST /v1/pcs/{pcId}/speech/transcribe?language=zh
+app.MapPost("/v1/pcs/{pcId:guid}/speech/transcribe", async (
+    Guid pcId,
+    string? language,
+    HttpRequest request,
+    SqliteStore db,
+    SpeechTranscriptions speech,
+    PcQueueSignals signals,
+    ServerOptions options) =>
+{
+    (AuthenticatedDevice? phone, IResult? authError) = BearerAuthHelper.Authenticate(request, db, DeviceRole.Phone);
+    if (authError is not null) return authError;
+    if (pcId == Guid.Empty) return BadRequest("invalid_pc_id", "The requested PC ID must not be empty.");
+    if (!db.HasActivePcForUser(phone!.UserId!, pcId))
+    {
+        return Results.Json(
+            new ErrorResponse("pc_not_found", "Target PC was not found."),
+            statusCode: StatusCodes.Status404NotFound);
+    }
+
+    if (!TryNormalizeSpeechContentType(request.ContentType, out string contentType))
+    {
+        return Results.Json(
+            new ErrorResponse("unsupported_media_type", "Audio Content-Type must be audio/mp4, audio/m4a, audio/aac, audio/ogg, audio/webm, audio/wav, or audio/mpeg."),
+            statusCode: StatusCodes.Status415UnsupportedMediaType);
+    }
+
+    string normalizedLang = string.IsNullOrWhiteSpace(language) ? "auto" : language.Trim();
+    if (normalizedLang.Length > 32 || !char.IsAsciiLetter(normalizedLang[0]) ||
+        normalizedLang.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')))
+    {
+        return BadRequest("invalid_request", "Expected a language code such as zh, en or zh-CN.");
+    }
+
+    int maxAudioBytes = Math.Clamp(options.MaxSpeechAudioBytes, 64 * 1024, 8 * 1024 * 1024);
+    (bool readOk, byte[]? audioBytes, IResult? readError) = await ReadBoundedBytesAsync(request, maxAudioBytes);
+    if (!readOk) return readError!;
+
+    string normalizedPcId = pcId.ToString("D");
+    if (!speech.TryEnqueue(normalizedPcId, phone.UserId!, contentType, normalizedLang, audioBytes!,
+            out Guid requestId, out Task<SpeechTranscribeResult> completionTask))
+    {
+        return Results.Json(
+            new ErrorResponse("speech_queue_busy", "Too many pending speech transcription requests for this PC."),
+            statusCode: StatusCodes.Status429TooManyRequests);
+    }
+
+    request.HttpContext.Response.Headers.CacheControl = "no-store";
+    signals.Notify(normalizedPcId, PcQueue.Speech);
+
+    try
+    {
+        SpeechTranscribeResult completed = await completionTask.WaitAsync(TimeSpan.FromSeconds(15), request.HttpContext.RequestAborted);
+        return Results.Ok(new SpeechTranscribeResponse(requestId, completed.Status, completed.Text, completed.Error));
+    }
+    catch (TimeoutException)
+    {
+        return Results.Ok(new SpeechTranscribeResponse(requestId, "pending"));
+    }
+    catch (OperationCanceledException) when (request.HttpContext.RequestAborted.IsCancellationRequested)
+    {
+        return Results.Empty;
+    }
+});
+
+// GET /v1/pcs/{pcId}/speech/transcribe/{id}
+app.MapGet("/v1/pcs/{pcId:guid}/speech/transcribe/{id:guid}", (
+    Guid pcId,
+    Guid id,
+    HttpRequest request,
+    SqliteStore db,
+    SpeechTranscriptions speech) =>
+{
+    (AuthenticatedDevice? phone, IResult? authError) = BearerAuthHelper.Authenticate(request, db, DeviceRole.Phone);
+    if (authError is not null) return authError;
+    request.HttpContext.Response.Headers.CacheControl = "no-store";
+    SpeechTranscribeResponse? status = speech.GetStatus(pcId.ToString("D"), phone!.UserId!, id);
+    return status is null ? Results.NotFound() : Results.Ok(status);
+});
+
+// GET /v1/pc/speech-requests
+app.MapGet("/v1/pc/speech-requests", (
+    int? waitSeconds, HttpRequest request, SqliteStore db, SpeechTranscriptions speech, PcQueueSignals signals) =>
+    PollPcQueueAsync(request, db, signals, PcQueue.Speech, waitSeconds,
+        pc => speech.Take(pc.PcId!, pc.UserId), work => work is not null, work => Results.Ok(new { request = work })));
+
+// GET /v1/pc/speech-requests/{id}/audio
+app.MapGet("/v1/pc/speech-requests/{id:guid}/audio", (
+    Guid id, HttpRequest request, SqliteStore db, SpeechTranscriptions speech) =>
+{
+    (AuthenticatedDevice? pc, IResult? authError) = BearerAuthHelper.Authenticate(request, db, DeviceRole.Pc);
+    if (authError is not null) return authError;
+    request.HttpContext.Response.Headers.CacheControl = "no-store";
+    (byte[] Bytes, string ContentType)? audio = speech.ReadAudio(pc!.PcId!, pc.UserId, id);
+    return audio is null ? Results.NotFound() : Results.Bytes(audio.Value.Bytes, audio.Value.ContentType);
+});
+
+// PUT /v1/pc/speech-requests/{id}
+app.MapPut("/v1/pc/speech-requests/{id:guid}", async (
+    Guid id, HttpRequest request, SqliteStore db, SpeechTranscriptions speech) =>
+{
+    (AuthenticatedDevice? pc, IResult? authError) = BearerAuthHelper.Authenticate(request, db, DeviceRole.Pc);
+    if (authError is not null) return authError;
+    (bool ok, SpeechTranscribeResult? result, IResult? parseError) =
+        await ReadBoundedJsonAsync<SpeechTranscribeResult>(request, requestJsonOptions, 64 * 1024);
+    if (!ok) return parseError!;
+    if (result is null || result.Status is not ("ready" or "failed") ||
+        result.Text is { Length: > 16_000 } || result.Error is { Length: > 1_000 })
+    {
+        return BadRequest("invalid_request", "Invalid speech transcription result payload.");
+    }
+
+    return speech.Complete(pc!.PcId!, pc.UserId, id, result) ? Results.NoContent() : Results.NotFound();
 });
 
 app.MapPost("/v1/pc/heartbeat", (HttpRequest request, SqliteStore db) =>
@@ -904,7 +1020,8 @@ app.MapPut("/v1/pc/media/{mediaId}", async (
     string? fileName,
     HttpRequest request,
     SqliteStore db,
-    MediaStore media) =>
+    MediaStore media,
+    ServerOptions options) =>
 {
     (AuthenticatedDevice? pc, IResult? authError) =
         BearerAuthHelper.Authenticate(request, db, DeviceRole.Pc);
@@ -943,7 +1060,7 @@ app.MapPut("/v1/pc/media/{mediaId}", async (
         return Results.Json(
             new ErrorResponse(
                 "unsupported_media_type",
-                "Content-Type must be image/jpeg, image/png, image/webp, video/mp4, or video/webm."),
+                "Content-Type must be image/jpeg, image/png, image/webp, image/gif, video/mp4, or video/webm."),
             statusCode: StatusCodes.Status415UnsupportedMediaType);
     }
 
@@ -957,12 +1074,32 @@ app.MapPut("/v1/pc/media/{mediaId}", async (
     await media.UploadGate.WaitAsync(request.HttpContext.RequestAborted);
     try
     {
+        long TryEvictOldestMedia(long bytesNeeded)
+        {
+            int minAgeSec = Math.Max(0, options.MediaEvictionMinAgeSeconds);
+            DateTimeOffset cutoff = DateTimeOffset.UtcNow.AddSeconds(-minAgeSec);
+            long freed = 0;
+            var candidates = db.ListOldestMediaForEviction(cutoff, 64);
+            foreach (var (evictPcId, evictMediaId, sizeBytes) in candidates)
+            {
+                if (evictPcId == parsedPcId && evictMediaId == parsedMediaId) continue;
+                media.TryDeleteMediaFile(evictPcId, evictMediaId);
+                if (db.DeletePcMediaRow(evictPcId, evictMediaId))
+                {
+                    freed += Math.Max(0L, sizeBytes);
+                }
+                if (freed >= bytesNeeded) break;
+            }
+            return freed;
+        }
+
         MediaWriteOutcome writeOutcome = await media.WriteImmutableAsync(
             parsedPcId,
             parsedMediaId,
             request.Body,
             request.ContentLength,
-            request.HttpContext.RequestAborted);
+            request.HttpContext.RequestAborted,
+            TryEvictOldestMedia);
 
         if (writeOutcome.Status == MediaWriteStatus.EmptyBody)
         {
@@ -1367,6 +1504,134 @@ static async Task<(bool Ok, T? Value, IResult? ErrorResult)> ReadOptionalJsonAsy
     {
         return (false, default, BadRequest("invalid_json", "Request body is not valid JSON."));
     }
+}
+
+static bool IsValidConversationPage(ConversationPage? page)
+{
+    if (page is null || page.Status is not ("ready" or "unavailable") || page.NextCursor is { Length: > 512 } ||
+        page.Messages is null || page.Messages.Count > 96)
+    {
+        return false;
+    }
+
+    foreach (ConversationMessage m in page.Messages)
+    {
+        if (m is null || string.IsNullOrEmpty(m.Id) || m.Id.Length > 256 ||
+            m.Role is not ("user" or "assistant") ||
+            m.Text is null || m.Text.Length > 48_000 ||
+            m.Status is { Length: > 64 })
+        {
+            return false;
+        }
+
+        bool hasBlocks = m.Blocks is { Count: > 0 };
+        if (string.IsNullOrWhiteSpace(m.Text) && !hasBlocks)
+        {
+            return false;
+        }
+
+        if (m.Blocks is not null)
+        {
+            if (m.Blocks.Count > 64) return false;
+            foreach (ContentBlock block in m.Blocks)
+            {
+                if (!IsValidContentBlock(block)) return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+static bool IsValidContentBlock(ContentBlock? block)
+{
+    if (block is null || block.Kind is not ("markdown" or "thinking" or "tool_call" or "command" or "file_diff" or "media" or "notice"))
+    {
+        return false;
+    }
+
+    if (block.Text is { Length: > 48_000 } ||
+        block.Title is { Length: > 512 } ||
+        block.Status is { Length: > 64 } ||
+        block.Language is { Length: > 64 } ||
+        block.Command is { Length: > 4_096 } ||
+        block.Output is { Length: > 32_768 } ||
+        block.Diff is { Length: > 32_768 })
+    {
+        return false;
+    }
+
+    if (block.Media is { } media)
+    {
+        if (string.IsNullOrWhiteSpace(media.MediaId) || media.MediaId.Length > 64 ||
+            media.Kind is not ("image" or "video") ||
+            string.IsNullOrWhiteSpace(media.FileName) || media.FileName.Length > 255 ||
+            string.IsNullOrWhiteSpace(media.ContentType) || media.ContentType.Length > 64 ||
+            media.SizeBytes < 0 ||
+            media.PreviewMediaId is { Length: > 64 } ||
+            media.Caption is { Length: > 512 } ||
+            media.State is not (null or "ready" or "uploading" or "unavailable"))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool TryNormalizeSpeechContentType(string? rawContentType, out string normalized)
+{
+    normalized = "audio/mp4";
+    if (string.IsNullOrWhiteSpace(rawContentType))
+    {
+        return true;
+    }
+
+    string mediaType = rawContentType.Split(';', 2)[0].Trim().ToLowerInvariant();
+    if (mediaType is "audio/mp4" or "audio/m4a" or "audio/x-m4a" or "audio/aac" or "audio/ogg" or "audio/webm" or "audio/wav" or "audio/x-wav" or "audio/mpeg" or "application/octet-stream")
+    {
+        normalized = mediaType;
+        return true;
+    }
+
+    return false;
+}
+
+static async Task<(bool Ok, byte[]? Bytes, IResult? ErrorResult)> ReadBoundedBytesAsync(
+    HttpRequest request,
+    int maxBodyBytes)
+{
+    if (request.ContentLength.HasValue && request.ContentLength.Value > maxBodyBytes)
+    {
+        return (false, null, PayloadTooLarge(
+            "payload_too_large",
+            $"Request payload exceeds the maximum allowed size of {maxBodyBytes} bytes."));
+    }
+
+    using var buffer = new MemoryStream();
+    byte[] chunk = new byte[16_384];
+    int totalRead = 0;
+
+    while (true)
+    {
+        int read = await request.Body.ReadAsync(chunk.AsMemory(0, chunk.Length), request.HttpContext.RequestAborted);
+        if (read == 0) break;
+        totalRead += read;
+        if (totalRead > maxBodyBytes)
+        {
+            return (false, null, PayloadTooLarge(
+                "payload_too_large",
+                $"Request payload exceeds the maximum allowed size of {maxBodyBytes} bytes."));
+        }
+        buffer.Write(chunk, 0, read);
+    }
+
+    if (totalRead == 0)
+    {
+        return (false, null, BadRequest("invalid_request", "Audio payload must not be empty."));
+    }
+
+    return (true, buffer.ToArray(), null);
 }
 
 public partial class Program;

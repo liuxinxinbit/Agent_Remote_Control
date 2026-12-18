@@ -3,7 +3,8 @@ namespace Server.Data;
 public enum PcQueue
 {
     Commands,
-    History
+    History,
+    Speech
 }
 
 public sealed class PcQueueSignals

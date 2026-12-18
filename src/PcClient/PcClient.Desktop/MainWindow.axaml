@@ -258,15 +258,18 @@
               <Border Padding="14" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
                 <StackPanel Spacing="10">
                   <TextBlock Text="工具路径覆盖与轮询间隔" FontSize="15" FontWeight="SemiBold" />
-                  <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto">
+                  <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto">
                     <TextBlock Grid.Row="0" Grid.Column="0" Text="Codex CLI 路径:" VerticalAlignment="Center" Margin="0,0,10,8" />
                     <TextBox x:Name="CodexExeTextBox" Grid.Row="0" Grid.Column="1" Margin="0,0,0,8" Watermark="codex 或显式绝对路径" />
 
                     <TextBlock Grid.Row="1" Grid.Column="0" Text="Antigravity (agy):" VerticalAlignment="Center" Margin="0,0,10,8" />
                     <TextBox x:Name="AgyExeTextBox" Grid.Row="1" Grid.Column="1" Margin="0,0,0,8" Watermark="agy 或显式绝对路径" />
 
-                    <TextBlock Grid.Row="2" Grid.Column="0" Text="轮询间隔 (秒):" VerticalAlignment="Center" Margin="0,0,10,0" />
-                    <TextBox x:Name="PollIntervalTextBox" Grid.Row="2" Grid.Column="1" Width="120" HorizontalAlignment="Left" Watermark="2" />
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="本地语音识别 (可选):" VerticalAlignment="Center" Margin="0,0,10,8" />
+                    <TextBox x:Name="SpeechCliTextBox" Grid.Row="2" Grid.Column="1" Margin="0,0,0,8" Watermark="如 whisper-cli -m model.bin -l {language} -f {input} --no-timestamps" />
+
+                    <TextBlock Grid.Row="3" Grid.Column="0" Text="轮询间隔 (秒):" VerticalAlignment="Center" Margin="0,0,10,0" />
+                    <TextBox x:Name="PollIntervalTextBox" Grid.Row="3" Grid.Column="1" Width="120" HorizontalAlignment="Left" Watermark="2" />
                   </Grid>
                   <StackPanel Orientation="Horizontal" Spacing="8">
                     <Button x:Name="SaveToolConfigButton" Content="保存配置并重新识别" Click="OnSaveToolConfigClick" />

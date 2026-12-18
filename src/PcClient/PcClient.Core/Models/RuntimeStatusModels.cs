@@ -47,7 +47,8 @@ public sealed record PcRuntimeSnapshot(
     IReadOnlyList<CommandLedgerEntry> PendingConfirmationCommands,
     IReadOnlyList<CommandLedgerEntry> RecentCommands,
     IReadOnlyList<RuntimeLogEntry> RecentLogs,
-    ToolDiscoverySnapshot ToolDiscovery);
+    ToolDiscoverySnapshot ToolDiscovery,
+    string? SpeechCliCommand = null);
 
 public sealed record PairingResult(
     bool Succeeded,

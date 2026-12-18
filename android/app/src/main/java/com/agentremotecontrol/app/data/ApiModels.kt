@@ -138,13 +138,56 @@ data class SessionDto(
 )
 
 @Serializable
-data class ConversationMessage(val id: String, val role: String, val text: String)
+data class MediaBlockRefDto(
+    val mediaId: String,
+    val kind: String = "image",
+    val fileName: String = "",
+    val contentType: String = "",
+    val sizeBytes: Long = 0L,
+    val previewMediaId: String? = null,
+    val caption: String? = null,
+    val state: String? = null
+)
+
+@Serializable
+data class ContentBlockDto(
+    val kind: String,
+    val text: String? = null,
+    val title: String? = null,
+    val status: String? = null,
+    val language: String? = null,
+    val command: String? = null,
+    val exitCode: Int? = null,
+    val output: String? = null,
+    val diff: String? = null,
+    val additions: Int? = null,
+    val deletions: Int? = null,
+    val media: MediaBlockRefDto? = null
+)
+
+@Serializable
+data class ConversationMessage(
+    val id: String,
+    val role: String,
+    val text: String,
+    val timestampUtc: String? = null,
+    val status: String? = null,
+    val blocks: List<ContentBlockDto>? = null
+)
 
 @Serializable
 data class ConversationPage(
     val status: String,
     val messages: List<ConversationMessage> = emptyList(),
     val nextCursor: String? = null
+)
+
+@Serializable
+data class SpeechTranscribeResponse(
+    val requestId: String = "",
+    val status: String = "",
+    val text: String? = null,
+    val error: String? = null
 )
 
 @Serializable

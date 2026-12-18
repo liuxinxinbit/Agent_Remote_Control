@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Arc.Protocol;
 using Microsoft.Data.Sqlite;
 
 namespace PcClient.Core.Execution;
 
-internal static class AntigravityConversationHistory
+internal static partial class AntigravityConversationHistory
 {
     private const int PageSize = 24;
 
@@ -30,10 +32,10 @@ internal static class AntigravityConversationHistory
         }.ConnectionString);
         await db.OpenAsync(cancellationToken).ConfigureAwait(false);
         using SqliteCommand command = db.CreateCommand();
-        // Read user inputs and visible assistant text from their trajectory steps.
+        // Desktop stores tool results separately from the assistant text that requested them.
         command.CommandText = """
-            SELECT idx, step_type, step_payload FROM steps
-            WHERE idx < $before AND step_type IN (14, 15) AND step_format = 0
+            SELECT idx, step_type, step_payload, status FROM steps
+            WHERE idx < $before AND step_type IN (14, 15, 132) AND step_format = 0
               AND length(step_payload) BETWEEN 1 AND 4194304
             ORDER BY idx DESC LIMIT $limit
             """;
@@ -49,20 +51,107 @@ internal static class AntigravityConversationHistory
             oldest = rows.GetInt64(0);
             int type = rows.GetInt32(1);
             string idText = oldest.ToString(CultureInfo.InvariantCulture);
-            string text = ReadMessageText((byte[])rows.GetValue(2), type);
-            if (!string.IsNullOrWhiteSpace(text))
-                messages.Add(new ConversationMessage(idText, type == 14 ? "user" : "assistant", text));
+            byte[] payload = (byte[])rows.GetValue(2);
+            ConversationMessage? entry = ParseStep(idText, type, payload, rows.GetInt32(3));
+            if (entry is not null) messages.Add(entry);
         }
         messages.Reverse();
         return new("ready", messages, count > PageSize ? oldest.ToString(CultureInfo.InvariantCulture) : null);
     }
 
-    private static string ReadMessageText(ReadOnlySpan<byte> payload, int type)
+    internal static ConversationMessage? ParseStep(string id, int type, byte[] payload, int status)
     {
-        // The desktop search index maps these fields to user_body and agent_body respectively.
+        if (type == 132)
+        {
+            ContentBlock? block = ReadToolResult(payload, status);
+            if (block is null) return null;
+            return new ConversationMessage(id, "assistant", block.Command ?? block.Title ?? "工具调用", Blocks: [block]);
+        }
+
+        if (type is not (14 or 15)) return null;
         ReadOnlySpan<byte> message = FindBytes(payload, type == 14 ? 19 : 20);
-        return Encoding.UTF8.GetString(FindBytes(message, type == 14 ? 2 : 1)).Trim();
+        string text = ReadText(message, type == 14 ? 2 : 1);
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        return new ConversationMessage(id, type == 14 ? "user" : "assistant", text,
+            Blocks: [new ContentBlock("markdown", Text: text)]);
     }
+
+    // Only read named arguments and the rendered tool result. Other metadata includes
+    // internal model data and full file contents unrelated to the displayed change.
+    private static ContentBlock? ReadToolResult(ReadOnlySpan<byte> payload, int status)
+    {
+        ReadOnlySpan<byte> call = FindBytes(FindBytes(payload, 5), 4);
+        string name = ReadText(call, 2);
+        if (name.Length is 0 or > 128 || name.Any(char.IsControl)) return null;
+        ReadOnlySpan<byte> result = FindBytes(FindBytes(payload, 140), 2);
+        string output = ReadText(result, 1);
+        string? state = status switch { 3 => "success", 5 => "error", _ => null };
+        ReadOnlySpan<byte> arguments = FindBytes(call, 3);
+        if (arguments.IsEmpty) return new ContentBlock("tool_call", Title: name, Status: state);
+
+        try
+        {
+            using var doc = JsonDocument.Parse(arguments.ToArray());
+            JsonElement args = doc.RootElement;
+            string? path = StringField(args, "Path");
+            if (name == "run_command" && StringField(args, "CommandLine") is { } line)
+            {
+                Match exit = CommandExit().Match(output);
+                int? code = exit.Success && int.TryParse(exit.Groups[1].Value, out int parsed) ? parsed : null;
+                return new ContentBlock("command", Title: name, Command: line, ExitCode: code,
+                    Status: code is not null and not 0 ? "error" : state, Output: output);
+            }
+
+            if (name == "edit_file" && status == 3 && path is not null)
+            {
+                IEnumerable<JsonElement> edits = args.TryGetProperty("Edits", out var batch) && batch.ValueKind == JsonValueKind.Array
+                    ? batch.EnumerateArray() : [args];
+                var diff = new StringBuilder();
+                int added = 0, deleted = 0;
+                foreach (var edit in edits)
+                {
+                    if (StringField(edit, "Target") is not { } oldText ||
+                        StringField(edit, "Replacement") is not { } newText) continue;
+                    if (diff.Length > 0) diff.AppendLine("@@");
+                    deleted += AppendLines(diff, '-', oldText);
+                    added += AppendLines(diff, '+', newText);
+                }
+                if (diff.Length > 0)
+                    return new ContentBlock("file_diff", Title: path, Status: state, Language: "diff",
+                        Diff: diff.ToString(), Additions: added, Deletions: deleted);
+            }
+
+            // Avoid duplicating the contents of every file inspected by the agent.
+            return new ContentBlock("tool_call", Title: name, Status: state, Command: path,
+                Output: name is "write_file" or "edit_file" or "manage_task" ? output : null);
+        }
+        catch (JsonException)
+        {
+            return new ContentBlock("tool_call", Title: name, Status: state);
+        }
+    }
+
+    private static int AppendLines(StringBuilder diff, char prefix, string text)
+    {
+        using var reader = new StringReader(text);
+        int count = 0;
+        while (reader.ReadLine() is { } line)
+        {
+            diff.Append(prefix).AppendLine(line);
+            count++;
+        }
+        return count;
+    }
+
+    private static string? StringField(JsonElement item, string key) =>
+        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(key, out var value) &&
+        value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    [GeneratedRegex(@"^\s*Command exited with code (-?\d+)\b", RegexOptions.CultureInvariant)]
+    private static partial Regex CommandExit();
+
+    private static string ReadText(ReadOnlySpan<byte> message, int field) =>
+        Encoding.UTF8.GetString(FindBytes(message, field)).TrimEnd('\r', '\n');
 
     private static ReadOnlySpan<byte> FindBytes(ReadOnlySpan<byte> bytes, int field)
     {

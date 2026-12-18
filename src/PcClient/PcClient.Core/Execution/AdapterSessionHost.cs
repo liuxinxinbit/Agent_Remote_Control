@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using Arc.Protocol;
 using AgentAdapters.Abstractions;
 using AgentAdapters.Antigravity;
 using AgentAdapters.Codex;
@@ -37,13 +38,76 @@ public sealed class AdapterSessionHost : IAsyncDisposable
         public Action<string>? CurrentDeltaHandler { get; set; }
     }
 
+    private sealed class LiveTurnProgress
+    {
+        public object Gate { get; } = new();
+        public string TurnId { get; } = "live-" + Guid.NewGuid().ToString("N")[..8];
+        public DateTimeOffset StartedAtUtc { get; } = DateTimeOffset.UtcNow;
+        public StringBuilder ThinkingBuffer { get; } = new();
+        public StringBuilder TextBuffer { get; } = new();
+        public List<ContentBlock> ToolBlocks { get; } = [];
+    }
+
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _sessionLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, LiveAdapterEntry> _liveAdapters = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, LiveTurnProgress> _liveTurns = new(StringComparer.Ordinal);
     private readonly Action<string, string, string> _log;
 
     public AdapterSessionHost(Action<string, string, string> log)
     {
         _log = log;
+    }
+
+    public ConversationMessage? GetLiveTurnMessage(string productSessionId)
+    {
+        if (!_liveTurns.TryGetValue(productSessionId, out LiveTurnProgress? progress))
+        {
+            return null;
+        }
+
+        lock (progress.Gate)
+        {
+            var blocks = new List<ContentBlock>();
+            if (progress.ThinkingBuffer.Length > 0)
+            {
+                string thinking = progress.ThinkingBuffer.ToString().Trim();
+                if (thinking.Length > 0)
+                {
+                    blocks.Add(new ContentBlock(
+                        Kind: "thinking",
+                        Text: thinking.Length > 8_000 ? thinking[^8_000..] : thinking,
+                        Title: "正在思考…",
+                        Status: "running"));
+                }
+            }
+
+            if (progress.ToolBlocks.Count > 0)
+            {
+                blocks.AddRange(progress.ToolBlocks.TakeLast(12));
+            }
+
+            string text = progress.TextBuffer.ToString().Trim();
+            if (text.Length > 0)
+            {
+                blocks.Add(new ContentBlock("markdown", Text: text));
+            }
+
+            if (blocks.Count == 0)
+            {
+                blocks.Add(new ContentBlock("notice", Text: "正在执行中，等待输出…", Title: "执行中", Status: "running"));
+            }
+
+            string fallbackText = text.Length > 0
+                ? text
+                : (progress.ToolBlocks.LastOrDefault()?.Title ?? "正在执行中…");
+            return new ConversationMessage(
+                Id: progress.TurnId,
+                Role: "assistant",
+                Text: fallbackText,
+                TimestampUtc: progress.StartedAtUtc,
+                Status: "running",
+                Blocks: blocks);
+        }
     }
 
     public async Task<AdapterProbeSummary> ProbeAdaptersAsync(
@@ -132,6 +196,7 @@ public sealed class AdapterSessionHost : IAsyncDisposable
 
                 _log("INFO", "Adapter", $"Created native {provider} session '{entry.NativeSessionId}' for product session '{productSessionId}'.");
 
+                _liveTurns[productSessionId] = new LiveTurnProgress();
                 TurnSubmissionResult turn = await adapter.SendTurnAsync(
                     entry.NativeSessionId,
                     promptText,
@@ -157,6 +222,7 @@ public sealed class AdapterSessionHost : IAsyncDisposable
             }
             finally
             {
+                _liveTurns.TryRemove(productSessionId, out _);
                 entry.CurrentDeltaHandler = null;
             }
         }
@@ -198,6 +264,7 @@ public sealed class AdapterSessionHost : IAsyncDisposable
 
             try
             {
+                _liveTurns[productSessionId] = new LiveTurnProgress();
                 TurnSubmissionResult turn = await entry.Adapter.SendTurnAsync(
                     entry.NativeSessionId,
                     promptText,
@@ -222,6 +289,7 @@ public sealed class AdapterSessionHost : IAsyncDisposable
             }
             finally
             {
+                _liveTurns.TryRemove(productSessionId, out _);
                 entry.CurrentDeltaHandler = null;
                 if (session.NativeWorkspacePath is not null)
                 {
@@ -390,7 +458,59 @@ public sealed class AdapterSessionHost : IAsyncDisposable
 
                     if (ev.Kind == AdapterEventKind.TextDelta && !string.IsNullOrEmpty(ev.TextDelta))
                     {
+                        if (_liveTurns.TryGetValue(productSessionId, out LiveTurnProgress? progress))
+                        {
+                            lock (progress.Gate)
+                            {
+                                if (progress.TextBuffer.Length < 40_000)
+                                {
+                                    progress.TextBuffer.Append(ev.TextDelta);
+                                }
+                            }
+                        }
                         entry.CurrentDeltaHandler?.Invoke(ev.TextDelta);
+                    }
+                    else if (ev.Kind == AdapterEventKind.ReasoningDelta && !string.IsNullOrEmpty(ev.TextDelta))
+                    {
+                        if (_liveTurns.TryGetValue(productSessionId, out LiveTurnProgress? progress))
+                        {
+                            lock (progress.Gate)
+                            {
+                                if (progress.ThinkingBuffer.Length < 12_000)
+                                {
+                                    progress.ThinkingBuffer.Append(ev.TextDelta);
+                                }
+                            }
+                        }
+                    }
+                    else if (ev.Kind == AdapterEventKind.ToolActivity && !string.IsNullOrWhiteSpace(ev.StatusMessage))
+                    {
+                        if (_liveTurns.TryGetValue(productSessionId, out LiveTurnProgress? progress))
+                        {
+                            string title = ev.StatusMessage.Trim();
+                            if (title.Length > 200) title = title[..200];
+                            string blockStatus = ev.State switch
+                            {
+                                TurnLifecycleState.Completed => "success",
+                                TurnLifecycleState.Failed => "error",
+                                _ => "running"
+                            };
+                            lock (progress.Gate)
+                            {
+                                if (progress.ToolBlocks.Count > 0 && progress.ToolBlocks[^1].Title == title)
+                                {
+                                    progress.ToolBlocks[^1] = progress.ToolBlocks[^1] with { Status = blockStatus };
+                                }
+                                else
+                                {
+                                    progress.ToolBlocks.Add(new ContentBlock("tool_call", Title: title, Status: blockStatus));
+                                    if (progress.ToolBlocks.Count > 24)
+                                    {
+                                        progress.ToolBlocks.RemoveAt(0);
+                                    }
+                                }
+                            }
+                        }
                     }
                     else if (ev.Kind == AdapterEventKind.ProcessExited)
                     {

@@ -323,11 +323,11 @@ internal sealed class DesktopSessionMonitor(string workingDirectory, Action<stri
             string preview = rows.GetString(2);
             string nativeId = id.ToString("D");
             // Summaries can be mirrored before the app index is refreshed. Route by the physical trajectory.
-            bool desktopStorage = fullDeviceAccess && !rows.IsDBNull(9) &&
+            bool desktopStorage = !rows.IsDBNull(9) &&
                 rows.GetString(9) == AntigravityDesktopStorage &&
                 File.Exists(Path.Combine(storage, "conversations", nativeId + ".db"));
             string? workspace = desktopStorage
-                ? ReadWorkspaceDirectory(rows.IsDBNull(8) ? null : rows.GetString(8))
+                ? ReadWorkspaceDirectory(rows.IsDBNull(8) ? null : rows.GetString(8), fullDeviceAccess)
                 : catalog is not null && catalog.TryGetValue(nativeId, out string? directory)
                     ? NormalizeAcpDirectory(directory)
                     : null;
@@ -384,12 +384,13 @@ internal sealed class DesktopSessionMonitor(string workingDirectory, Action<stri
         return directory;
     }
 
-    private static string ReadWorkspaceDirectory(string? workspaceUris)
+    private static string ReadWorkspaceDirectory(string? workspaceUris, bool fullDeviceAccess)
     {
         if (string.IsNullOrWhiteSpace(workspaceUris)) return string.Empty;
         try
         {
             string[] uris = JsonSerializer.Deserialize<string[]>(workspaceUris) ?? [];
+            if (!fullDeviceAccess && uris.Length != 1) return string.Empty;
             return uris.Select(NormalizeAcpDirectory).FirstOrDefault(path =>
                 Path.IsPathFullyQualified(path) && Directory.Exists(path)) ?? string.Empty;
         }
@@ -411,9 +412,15 @@ internal sealed class DesktopSessionMonitor(string workingDirectory, Action<stri
     {
         if (provider == ProviderNames.Antigravity)
         {
-            return state.FullDeviceAccess && observed?.NativeSessionId is not null
-                ? FullDeviceWorkspace.AntigravityId
-                : AntigravityReadOnlyWorkspace;
+            if (observed?.NativeSessionId is null) return AntigravityReadOnlyWorkspace;
+            if (state.FullDeviceAccess) return FullDeviceWorkspace.AntigravityId;
+            if (!observed.UseAntigravityDesktopStorage ||
+                observed.NativeWorkspacePath is not { } path || !Directory.Exists(path))
+                return AntigravityReadOnlyWorkspace;
+
+            return state.Workspaces.FirstOrDefault(w => w.AllowRemoteControl &&
+                w.Provider == ProviderNames.Antigravity && PathsMatch(w.AbsolutePath, path))
+                ?.WorkspaceId ?? AntigravityReadOnlyWorkspace;
         }
 
         if (observed?.NativeWorkspacePath is not { } directory) return CodexReadOnlyWorkspace;

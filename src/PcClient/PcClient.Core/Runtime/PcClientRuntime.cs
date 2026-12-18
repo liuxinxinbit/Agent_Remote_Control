@@ -51,6 +51,9 @@ public sealed class PcClientRuntime : IAsyncDisposable
     private readonly ToolDiscoveryService _toolDiscoveryService;
     private readonly DesktopSessionMonitor _desktopSessionMonitor;
     private readonly ResultMediaUploader _historyMediaUploader;
+    private readonly LocalSpeechTranscriber _speechTranscriber;
+    private readonly Channel<HistoryMediaWork> _mediaUploads = Channel.CreateBounded<HistoryMediaWork>(
+        new BoundedChannelOptions(24) { SingleReader = true, SingleWriter = false });
 
     private string? _cachedToken;
     private SyncTarget? _snapshotTarget;
@@ -89,6 +92,7 @@ public sealed class PcClientRuntime : IAsyncDisposable
         _credentialProtector = new CredentialProtector(StateDirectory);
         _apiClient = new ServerApiClient(httpClient);
         _historyMediaUploader = new ResultMediaUploader(_apiClient, AppendLog);
+        _speechTranscriber = new LocalSpeechTranscriber(AppendLog);
         _adapterHost = new AdapterSessionHost(AppendLog);
         _toolDiscoveryService = new ToolDiscoveryService(AppendLog);
         _desktopSessionMonitor = new DesktopSessionMonitor(StateDirectory, AppendLog);
@@ -99,7 +103,8 @@ public sealed class PcClientRuntime : IAsyncDisposable
             _adapterHost,
             UploadSnapshotOnlyAsync,
             AppendLog,
-            _desktopSessionMonitor);
+            _desktopSessionMonitor,
+            QueueResultMediaAsync);
 
         try
         {
@@ -187,6 +192,7 @@ public sealed class PcClientRuntime : IAsyncDisposable
             PairedAtUtc = s.PairedAtUtc,
             CodexExecutablePath = s.CodexExecutablePath,
             AntigravityExecutablePath = s.AntigravityExecutablePath,
+            SpeechCliCommand = s.SpeechCliCommand,
             PollIntervalSeconds = s.PollIntervalSeconds,
             RemoteCommandsPaused = s.RemoteCommandsPaused,
             FullDeviceAccess = s.FullDeviceAccess,
@@ -257,7 +263,8 @@ public sealed class PcClientRuntime : IAsyncDisposable
             PendingConfirmationCommands: pendingConfirmation,
             RecentCommands: recentCommands,
             RecentLogs: recentLogs,
-            ToolDiscovery: discovery);
+            ToolDiscovery: discovery,
+            SpeechCliCommand: snapshotState.SpeechCliCommand);
     }
 
     public async Task<bool> CheckServerHealthAsync(string serverBaseUrl, CancellationToken cancellationToken = default)
@@ -356,7 +363,8 @@ public sealed class PcClientRuntime : IAsyncDisposable
         string? codexExecutablePath,
         string? antigravityExecutablePath,
         int? pollIntervalSeconds = null,
-        string? displayName = null)
+        string? displayName = null,
+        string? speechCliCommand = null)
     {
         _stateStore.Update(state =>
         {
@@ -368,6 +376,11 @@ public sealed class PcClientRuntime : IAsyncDisposable
             if (!string.IsNullOrWhiteSpace(antigravityExecutablePath))
             {
                 state.AntigravityExecutablePath = antigravityExecutablePath.Trim();
+            }
+
+            if (speechCliCommand is not null)
+            {
+                state.SpeechCliCommand = string.IsNullOrWhiteSpace(speechCliCommand) ? null : speechCliCommand.Trim();
             }
 
             if (pollIntervalSeconds is int interval && interval >= 1 && interval <= 60)
@@ -1074,7 +1087,8 @@ public sealed class PcClientRuntime : IAsyncDisposable
             RunSnapshotLoopAsync(firstSnapshot, cancellationToken),
             RunHeartbeatLoopAsync(firstSnapshot.Task, cancellationToken),
             RunCommandLoopAsync(firstSnapshot.Task, cancellationToken),
-            RunConversationHistoryAsync(firstSnapshot.Task, cancellationToken));
+            RunConversationHistoryAsync(firstSnapshot.Task, cancellationToken),
+            RunSpeechTranscriptionLoopAsync(firstSnapshot.Task, cancellationToken));
     }
 
     private async Task RunSnapshotLoopAsync(TaskCompletionSource firstSnapshot, CancellationToken cancellationToken)
@@ -1165,21 +1179,23 @@ public sealed class PcClientRuntime : IAsyncDisposable
     public async Task<ConversationPage> ReadLocalConversationAsync(string sessionId, string? cursor,
         CancellationToken cancellationToken = default)
     {
-        var (session, _, _) = FindHistorySession(sessionId);
-        return session is null ? new("unavailable", []) :
-            await ReadConversationAsync(session, cursor, cancellationToken).ConfigureAwait(false);
+        var (session, scope, _) = FindHistorySession(sessionId);
+        if (session is null) return new("unavailable", []);
+        var (page, _) = await ReadConversationWithMediaAsync(session, scope, cursor, cancellationToken).ConfigureAwait(false);
+        return page;
     }
 
     public IReadOnlyList<string> GetLocalConversationAttachments(string sessionId, ConversationPage page)
     {
-        var (_, directory, _) = FindHistorySession(sessionId);
-        return directory is null ? [] : page.Messages.SelectMany(m => ResultMediaUploader.ReadAttachments(directory, m.Text))
+        var (_, scope, _) = FindHistorySession(sessionId);
+        if (scope is null) return [];
+        return page.Messages.SelectMany(m => ResultMediaUploader.ReadAttachments(scope, m.Text))
             .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
             .Take(24).ToArray();
     }
 
-    private (ManagedSessionRecord? Session, string? Directory, bool Authorized) FindHistorySession(string sessionId) =>
-        _stateStore.Read<(ManagedSessionRecord?, string?, bool)>(state =>
+    private (ManagedSessionRecord? Session, MediaAccessScope? Scope, bool Authorized) FindHistorySession(string sessionId) =>
+        _stateStore.Read<(ManagedSessionRecord?, MediaAccessScope?, bool)>(state =>
         {
             ManagedSessionRecord? session = state.Sessions.FirstOrDefault(s => s.SessionId == sessionId) ??
                 _desktopSessionMonitor.Sessions.FirstOrDefault(s => s.SessionId == sessionId);
@@ -1193,61 +1209,173 @@ public sealed class PcClientRuntime : IAsyncDisposable
             AuthorizedWorkspace? workspace = state.Workspaces.FirstOrDefault(w => w.WorkspaceId == workspaceId);
             string? directory = session.NativeWorkspacePath;
             if (!Directory.Exists(directory)) directory = workspace?.AbsolutePath;
-            return (session.Clone(), Directory.Exists(directory) ? directory : null,
-                state.FullDeviceAccess || workspace?.AllowRemoteControl == true);
+            string? brainDir = ResultMediaUploader.ResolveAntigravityBrainDir(session.SessionId, session.Provider, session.NativeSessionId);
+            bool authorized = state.FullDeviceAccess || workspace?.AllowRemoteControl == true;
+            var scope = new MediaAccessScope(
+                PrimaryWorkspaceDir: Directory.Exists(directory) ? directory : null,
+                AntigravityBrainDir: brainDir,
+                AllowExplicitExternalFiles: state.FullDeviceAccess);
+            return (session.Clone(), scope, authorized);
         });
 
-    private async Task<ConversationPage> ReadConversationAsync(ManagedSessionRecord session, string? cursor,
+    private async Task<(ConversationPage Page, IReadOnlyList<ResolvedMediaFile> PendingMedia)> ReadConversationWithMediaAsync(
+        ManagedSessionRecord session,
+        MediaAccessScope? scope,
+        string? cursor,
         CancellationToken cancellationToken)
     {
-        if (session.NativeSessionId is not { } id) return new("unavailable", []);
-        try
-        {
-            if (session.Provider == ProviderNames.Antigravity && Guid.TryParse(id, out Guid conversationId))
-                return await AntigravityConversationHistory.ReadAsync(conversationId, session.UseAntigravityDesktopStorage,
-                    cursor, cancellationToken).ConfigureAwait(false);
+        var pendingMedia = new List<ResolvedMediaFile>();
+        string sourceId = "history:" + session.SessionId;
+        ConversationPage rawPage = new("unavailable", []);
 
-            if (session.Provider == ProviderNames.Codex && _desktopSessionMonitor.LocalCodex is { } codex)
+        if (session.NativeSessionId is { } id)
+        {
+            try
             {
-                var (messages, next) = await codex.ReadLocalChatPageAsync(id, cursor, cancellationToken).ConfigureAwait(false);
-                return new("ready", messages.Select(m => new ConversationMessage(m.Id, m.Role, m.Text)).ToArray(), next);
+                if (session.Provider == ProviderNames.Antigravity && Guid.TryParse(id, out Guid conversationId))
+                {
+                    rawPage = await AntigravityConversationHistory.ReadAsync(
+                        conversationId, session.UseAntigravityDesktopStorage, cursor, cancellationToken).ConfigureAwait(false);
+                    if (rawPage.Status == "ready" && scope is not null)
+                    {
+                        var enriched = new List<ConversationMessage>(rawPage.Messages.Count);
+                        foreach (ConversationMessage msg in rawPage.Messages)
+                        {
+                            enriched.Add(msg.Blocks?.Any(b => b.Kind == "markdown") == true
+                                ? AttachMediaBlocks(msg, scope, sourceId, extraPaths: null, pendingMedia)
+                                : msg);
+                        }
+                        if (cursor is null)
+                        {
+                            var known = pendingMedia.Select(f => f.FullPath).ToHashSet(
+                                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+                            var artifacts = ResultMediaUploader.ReadSessionArtifacts(scope).Where(path => !known.Contains(path)).ToArray();
+                            if (artifacts.Length > 0)
+                            {
+                                var gallery = new ConversationMessage("arc-session-artifacts", "assistant", "本次对话的附件");
+                                var bound = AttachMediaBlocks(gallery, scope, sourceId, artifacts, pendingMedia);
+                                if (bound.Blocks is not null) enriched.Add(bound);
+                            }
+                        }
+                        rawPage = rawPage with { Messages = enriched };
+                    }
+                }
+                else if (session.Provider == ProviderNames.Codex && _desktopSessionMonitor.LocalCodex is { } codex)
+                {
+                    var (messages, next) = await codex.ReadLocalChatPageAsync(id, cursor, cancellationToken).ConfigureAwait(false);
+                    var mapped = new List<ConversationMessage>(messages.Count);
+                    foreach (AgentAdapters.Codex.CodexChatMessage m in messages)
+                    {
+                        IReadOnlyList<ContentBlock>? blocks = m.Blocks?.Select(b => new ContentBlock(
+                            Kind: b.Kind,
+                            Text: b.Text,
+                            Title: b.Title,
+                            Status: b.Status,
+                            Language: b.Language,
+                            Command: b.Command,
+                            ExitCode: b.ExitCode,
+                            Output: b.Output,
+                            Diff: b.Diff,
+                            Additions: b.Additions,
+                            Deletions: b.Deletions)).ToList();
+
+                        var message = new ConversationMessage(
+                            Id: m.Id,
+                            Role: m.Role,
+                            Text: m.Text,
+                            TimestampUtc: m.TimestampUtc,
+                            Status: m.Status,
+                            Blocks: blocks);
+
+                        if (scope is not null)
+                        {
+                            message = AttachMediaBlocks(message, scope, sourceId, m.LocalMediaPaths, pendingMedia);
+                        }
+                        mapped.Add(message);
+                    }
+                    rawPage = new("ready", mapped, next);
+                }
+            }
+            catch (Exception ex) when (ex is AdapterException or Microsoft.Data.Sqlite.SqliteException or ObjectDisposedException)
+            {
+                AppendLog("WARN", "History", $"Could not read conversation history ({ex.GetType().Name}).");
             }
         }
-        catch (Exception ex) when (ex is AdapterException or Microsoft.Data.Sqlite.SqliteException or ObjectDisposedException)
+
+        // Merge in-progress live turn steps when viewing the latest page so the phone sees real-time activity.
+        if (cursor is null && _adapterHost.GetLiveTurnMessage(session.SessionId) is { } liveMessage)
         {
-            AppendLog("WARN", "History", $"Could not read conversation history ({ex.GetType().Name}).");
+            List<ConversationMessage> combined = rawPage.Status == "ready"
+                ? rawPage.Messages.ToList()
+                : [];
+            if (combined.All(m => m.Id != liveMessage.Id))
+            {
+                combined.Add(liveMessage);
+            }
+            rawPage = new("ready", combined, rawPage.NextCursor);
         }
-        return new("unavailable", []);
+
+        return (rawPage, pendingMedia);
     }
 
-    private sealed record HistoryMediaWork(string ServerUrl, string Token, string SessionId, string Text);
-
-    private Task RunConversationHistoryAsync(Task firstSnapshot, CancellationToken cancellationToken)
+    private ConversationMessage AttachMediaBlocks(
+        ConversationMessage message,
+        MediaAccessScope scope,
+        string sourceId,
+        IReadOnlyList<string>? extraPaths,
+        List<ResolvedMediaFile> pendingMedia)
     {
-        var media = Channel.CreateBounded<HistoryMediaWork>(new BoundedChannelOptions(8)
+        var (refs, files) = _historyMediaUploader.BuildBindings(scope, sourceId, message.Text, extraPaths);
+        if (refs.Count == 0) return message;
+
+        pendingMedia.AddRange(files);
+        List<ContentBlock> blocks = message.Blocks is { Count: > 0 }
+            ? message.Blocks.ToList()
+            : [new ContentBlock("markdown", Text: message.Text)];
+        foreach (MediaBlockRef mediaRef in refs)
         {
-            SingleReader = true,
-            SingleWriter = true,
-            FullMode = BoundedChannelFullMode.DropOldest
-        });
-        return Task.WhenAll(RunConversationReadsAsync(firstSnapshot, media.Writer, cancellationToken),
-            RunHistoryMediaAsync(media.Reader, cancellationToken));
+            blocks.Add(new ContentBlock("media", Media: mediaRef));
+        }
+        return message with { Blocks = blocks };
+    }
+
+    private sealed record HistoryMediaWork(string ServerUrl, string Token, string SessionId, IReadOnlyList<ResolvedMediaFile> Files);
+
+    private Task RunConversationHistoryAsync(Task firstSnapshot, CancellationToken cancellationToken) =>
+        Task.WhenAll(RunConversationReadsAsync(firstSnapshot, _mediaUploads.Writer, cancellationToken),
+            RunHistoryMediaAsync(_mediaUploads.Reader, cancellationToken));
+
+    private Task QueueResultMediaAsync(string url, string token, PcCommandDto command, AuthorizedWorkspace workspace,
+        string resultText, CancellationToken cancellationToken)
+    {
+        var scope = new MediaAccessScope(workspace.AbsolutePath,
+            ResultMediaUploader.ResolveAntigravityBrainDir(command.SessionId, workspace.Provider),
+            workspace.UseFullDeviceAccess);
+        var (_, files) = _historyMediaUploader.BuildBindings(scope, "history:" + command.SessionId, resultText);
+        if (files.Count == 0) return Task.CompletedTask;
+        if (IsBackgroundLoopRunning && _mediaUploads.Writer.TryWrite(new(url, token, command.SessionId, files)))
+            return Task.CompletedTask;
+
+        // CLI sync-once has no background reader.
+        return _historyMediaUploader.UploadResolvedFilesAsync(url, token, command.SessionId, files, cancellationToken);
     }
 
     private async Task RunHistoryMediaAsync(ChannelReader<HistoryMediaWork> reader, CancellationToken cancellationToken)
     {
         await foreach (HistoryMediaWork work in reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
         {
-            var (_, directory, authorized) = FindHistorySession(work.SessionId);
-            if (!authorized || directory is null || work.Token != _cachedToken ||
+            var (_, scope, authorized) = FindHistorySession(work.SessionId);
+            if (!authorized || scope is null || work.Files.Count == 0 || work.Token != _cachedToken ||
                 work.ServerUrl != _stateStore.Read(s => s.ServerBaseUrl)) continue;
 
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            deadline.CancelAfter(TimeSpan.FromMinutes(2));
+            deadline.CancelAfter(TimeSpan.FromMinutes(12));
             try
             {
-                await _historyMediaUploader.UploadAsync(work.ServerUrl, work.Token, "history:" + work.SessionId,
-                    work.SessionId, directory, work.Text, deadline.Token).ConfigureAwait(false);
+                // Recheck access after queueing in case a workspace was revoked or a path replaced.
+                var allowed = work.Files.Where(file => ResultMediaUploader.IsStillAuthorized(scope, file)).ToArray();
+                await _historyMediaUploader.UploadResolvedFilesAsync(work.ServerUrl, work.Token, work.SessionId, allowed, deadline.Token)
+                    .ConfigureAwait(false);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
@@ -1273,18 +1401,30 @@ public sealed class PcClientRuntime : IAsyncDisposable
                     .ConfigureAwait(false);
                 if (work is null || target != GetSyncTarget()) continue;
 
-                var (session, directory, authorized) = FindHistorySession(work.SessionId);
-                ConversationPage page = !authorized || session is null ? new("unavailable", []) :
-                    await ReadConversationAsync(session, work.Cursor, cancellationToken).ConfigureAwait(false);
+                var (session, scope, authorized) = FindHistorySession(work.SessionId);
+                ConversationPage page;
+                IReadOnlyList<ResolvedMediaFile> pendingMedia = [];
+                if (!authorized || session is null)
+                {
+                    page = new("unavailable", []);
+                }
+                else
+                {
+                    (page, pendingMedia) = await ReadConversationWithMediaAsync(session, scope, work.Cursor, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 ConversationMessage[] messages = page.Messages.TakeLast(96).ToArray();
-                string? attachmentText = directory is not null && messages.Length > 0
-                    ? string.Join("\n", messages.Select(m => m.Text)) : null;
                 page = page with { Messages = LimitPhoneHistoryPage(messages) };
                 await _apiClient.SubmitConversationReadAsync(target.Url, target.Token, work.RequestId, page, cancellationToken)
                     .ConfigureAwait(false);
-                if (attachmentText is not null && directory is not null &&
-                    ResultMediaUploader.ReadAttachments(directory, attachmentText).Any())
-                    media.TryWrite(new HistoryMediaWork(target.Url, target.Token, work.SessionId, attachmentText));
+
+                if (pendingMedia.Count > 0)
+                {
+                    ResolvedMediaFile[] deduped = pendingMedia.DistinctBy(f => f.MediaId).ToArray();
+                    if (!media.TryWrite(new HistoryMediaWork(target.Url, target.Token, work.SessionId, deduped)))
+                        AppendLog("WARN", "Media", "Media queue is full. Refresh the conversation to retry.");
+                }
             }
             catch (ServerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
             {
@@ -1298,29 +1438,100 @@ public sealed class PcClientRuntime : IAsyncDisposable
         }
     }
 
+    private async Task RunSpeechTranscriptionLoopAsync(Task firstSnapshot, CancellationToken cancellationToken)
+    {
+        await firstSnapshot.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        DateTimeOffset nextPoll = DateTimeOffset.MinValue;
+        while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (GetSyncTarget() is not { } target || DateTimeOffset.UtcNow < nextPoll) continue;
+
+            try
+            {
+                SpeechReadRequest? work = await _apiClient.TakeSpeechRequestAsync(
+                    target.Url, target.Token, cancellationToken, waitForChange: true).ConfigureAwait(false);
+                if (work is null || target != GetSyncTarget()) continue;
+
+                byte[] audioBytes = await _apiClient.GetSpeechAudioAsync(
+                    target.Url, target.Token, work.RequestId, cancellationToken).ConfigureAwait(false);
+                string? speechCmd = _stateStore.Read(s => s.SpeechCliCommand);
+                SpeechTranscribeResult result = await _speechTranscriber.TranscribeAsync(
+                    audioBytes, work.ContentType, work.Language, speechCmd, cancellationToken).ConfigureAwait(false);
+                await _apiClient.SubmitSpeechResultAsync(
+                    target.Url, target.Token, work.RequestId, result, cancellationToken).ConfigureAwait(false);
+            }
+            catch (ServerApiException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
+            {
+                // Older server does not support PC speech transcription relay yet.
+                nextPoll = DateTimeOffset.UtcNow.AddSeconds(30);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                nextPoll = DateTimeOffset.UtcNow.AddSeconds(6);
+                AppendLog("WARN", "Speech", $"Speech transcription relay will retry ({ex.GetType().Name}).");
+            }
+        }
+    }
+
     private static ConversationMessage[] LimitPhoneHistoryPage(ConversationMessage[] messages)
     {
         const string suffix = "\n…（完整内容请在电脑端查看）";
-        int remaining = 100_000;
-        int limit = 48_000;
-        int count = messages.Length;
+        int remaining = 180_000;
+        int limit = 40_000;
+        int count = Math.Max(1, messages.Length);
         foreach (int length in messages.Select(m => m.Text.Length).Order())
         {
             int available = remaining / count;
             if (length > available)
             {
-                limit = Math.Min(limit, available);
+                limit = Math.Min(limit, Math.Max(512, available));
                 break;
             }
             remaining -= length;
-            count--;
+            count = Math.Max(1, count - 1);
         }
 
-        int end = limit - suffix.Length;
-        return messages.Select(m => m.Text.Length <= limit ? m : m with
+        int blockBudget = 320_000;
+        var bounded = new ConversationMessage[messages.Length];
+        for (int i = messages.Length - 1; i >= 0; i--)
         {
-            Text = m.Text[..(char.IsHighSurrogate(m.Text[end - 1]) ? end - 1 : end)] + suffix
-        }).ToArray();
+            ConversationMessage m = messages[i];
+            string clippedText = ClipString(m.Text, limit, suffix);
+            IReadOnlyList<ContentBlock>? clippedBlocks = null;
+            if (m.Blocks is { Count: > 0 })
+            {
+                var list = new List<ContentBlock>(Math.Min(m.Blocks.Count, 64));
+                // Long tool runs must not push the final response and its attachments off the page.
+                if (m.Blocks.Count > 64)
+                    list.Add(new ContentBlock("notice", Text: $"已折叠较早的 {m.Blocks.Count - 63} 个执行片段，完整记录可在电脑查看。"));
+                foreach (ContentBlock b in m.Blocks.TakeLast(m.Blocks.Count > 64 ? 63 : 64))
+                {
+                    ContentBlock trimmed = b with
+                    {
+                        Title = b.Title is null ? null : ClipString(b.Title, 512, suffix),
+                        Command = b.Command is null ? null : ClipString(b.Command, 4_096, suffix),
+                        Text = b.Text is null ? null : ClipString(b.Text, Math.Min(limit, Math.Max(512, blockBudget)), suffix),
+                        Output = b.Output is null ? null : ClipString(b.Output, Math.Min(12_000, Math.Max(256, blockBudget)), suffix),
+                        Diff = b.Diff is null ? null : ClipString(b.Diff, Math.Min(12_000, Math.Max(256, blockBudget)), suffix)
+                    };
+                    int used = (trimmed.Text?.Length ?? 0) + (trimmed.Output?.Length ?? 0) + (trimmed.Diff?.Length ?? 0) + (trimmed.Command?.Length ?? 0);
+                    blockBudget = Math.Max(0, blockBudget - used);
+                    list.Add(trimmed);
+                }
+                clippedBlocks = list;
+            }
+            bounded[i] = m with { Text = clippedText, Blocks = clippedBlocks };
+        }
+        return bounded;
+    }
+
+    private static string ClipString(string value, int limit, string suffix)
+    {
+        if (value.Length <= limit) return value;
+        int end = Math.Max(1, limit - suffix.Length);
+        if (end < value.Length && char.IsHighSurrogate(value[end - 1])) end--;
+        return value[..end] + suffix;
     }
 
     private bool IsHeartbeatDue()

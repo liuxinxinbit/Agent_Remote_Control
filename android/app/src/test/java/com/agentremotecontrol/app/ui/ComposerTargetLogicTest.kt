@@ -267,7 +267,7 @@ class ComposerTargetLogicTest {
     }
 
     @Test
-    fun continueRejectsNativeAntigravityPendingConfirmationUnknownNativeCodexAndStaleWorkspaceDraft() {
+    fun continueChecksScopedAntigravityPendingConfirmationUnknownNativeCodexAndStaleWorkspaceDraft() {
         val workspaces = listOf(codexWorkspace, antigravityWorkspace)
 
         val nativeAntigravity = SessionDto(
@@ -277,7 +277,8 @@ class ComposerTargetLogicTest {
             status = "idle"
         )
         val agEval = ComposerTargetLogic.evaluateSessionContinue(nativeAntigravity, workspaces)
-        assertFalse(agEval.canContinue)
+        assertTrue(agEval.canContinue)
+        assertFalse(ComposerTargetLogic.evaluateSessionContinue(nativeAntigravity, listOf(codexWorkspace)).canContinue)
         val agComposer = startComposer(
             workspaceId = antigravityWorkspace.workspaceId,
             workspaceDisplayName = antigravityWorkspace.displayName,
@@ -286,7 +287,7 @@ class ComposerTargetLogicTest {
             action = CommandAction.CONTINUE,
             sessionId = nativeAntigravity.sessionId
         )
-        assertNotNull(ComposerTargetLogic.validateForSubmission(agComposer, workspaces, listOf(nativeAntigravity)))
+        assertNull(ComposerTargetLogic.validateForSubmission(agComposer, workspaces, listOf(nativeAntigravity)))
 
         val fullWorkspace = antigravityWorkspace.copy(workspaceId = "ws-full-antigravity")
         val authorizedNative = nativeAntigravity.copy(workspaceId = fullWorkspace.workspaceId)

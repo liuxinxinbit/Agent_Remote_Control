@@ -20,8 +20,8 @@ public sealed record MediaWriteOutcome(
 
 public sealed class MediaStore
 {
-    public const long MaxMediaBytes = 64L * 1024 * 1024;
-    private const long MaxStoredMediaBytes = 512L * 1024 * 1024;
+    public const long MaxMediaBytes = 256L * 1024 * 1024;
+    private const long DefaultMaxStoredMediaBytes = 512L * 1024 * 1024;
     private const int CopyBufferSize = 64 * 1024;
 
     private static readonly HashSet<string> AllowedContentTypes = new(StringComparer.OrdinalIgnoreCase)
@@ -29,13 +29,15 @@ public sealed class MediaStore
         "image/jpeg",
         "image/png",
         "image/webp",
+        "image/gif",
         "video/mp4",
         "video/webm"
     };
 
     private readonly string _mediaRootFullPath;
+    private readonly long _maxStoredMediaBytes;
 
-    public MediaStore(string databaseFullPath)
+    public MediaStore(string databaseFullPath, long? maxStoredMediaBytes = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(databaseFullPath);
 
@@ -46,6 +48,7 @@ public sealed class MediaStore
         }
 
         _mediaRootFullPath = Path.GetFullPath(Path.Combine(dataDirectory, "media"));
+        _maxStoredMediaBytes = maxStoredMediaBytes is > 0 ? maxStoredMediaBytes.Value : DefaultMaxStoredMediaBytes;
         Directory.CreateDirectory(_mediaRootFullPath);
     }
 
@@ -115,7 +118,8 @@ public sealed class MediaStore
         Guid mediaId,
         Stream source,
         long? contentLength,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<long, long>? tryFreeSpaceBytes = null)
     {
         if (contentLength.HasValue && contentLength.Value > MaxMediaBytes)
         {
@@ -134,9 +138,15 @@ public sealed class MediaStore
             {
                 return await ConfirmReplayAsync(finalPath, source, contentLength, cancellationToken);
             }
-            long storedTotal = Directory.EnumerateFiles(_mediaRootFullPath, "*", SearchOption.AllDirectories)
-                .Sum(file => new FileInfo(file).Length);
-            availableBytes = MaxStoredMediaBytes - storedTotal;
+            availableBytes = ComputeAvailableBytes();
+            long preNeeded = contentLength.HasValue
+                ? Math.Max(0L, contentLength.Value - availableBytes)
+                : (availableBytes <= 0 ? Math.Min(_maxStoredMediaBytes, 4L * 1024 * 1024) : 0L);
+            if (preNeeded > 0 && tryFreeSpaceBytes is not null)
+            {
+                tryFreeSpaceBytes(preNeeded);
+                availableBytes = ComputeAvailableBytes();
+            }
         }
 
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -180,9 +190,21 @@ public sealed class MediaStore
                     }
                     if (totalBytes > availableBytes)
                     {
-                        await tempStream.DisposeAsync();
-                        TryDeleteFilePath(tempPath);
-                        return new MediaWriteOutcome(MediaWriteStatus.QuotaExceeded);
+                        if (tryFreeSpaceBytes is not null)
+                        {
+                            long needed = Math.Max(totalBytes - availableBytes, Math.Min(_maxStoredMediaBytes, 1024L * 1024));
+                            if (tryFreeSpaceBytes(needed) > 0)
+                            {
+                                // Account for already-written temp bytes included in ComputeAvailableBytes
+                                availableBytes = ComputeAvailableBytes() + totalBytes - read;
+                            }
+                        }
+                        if (totalBytes > availableBytes)
+                        {
+                            await tempStream.DisposeAsync();
+                            TryDeleteFilePath(tempPath);
+                            return new MediaWriteOutcome(MediaWriteStatus.QuotaExceeded);
+                        }
                     }
 
                     await tempStream.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
@@ -291,6 +313,13 @@ public sealed class MediaStore
         {
             // Best-effort cleanup only.
         }
+    }
+
+    private long ComputeAvailableBytes()
+    {
+        long storedTotal = Directory.EnumerateFiles(_mediaRootFullPath, "*", SearchOption.AllDirectories)
+            .Sum(file => new FileInfo(file).Length);
+        return _maxStoredMediaBytes - storedTotal;
     }
 
     private string GetPcDirectoryPath(Guid pcId)

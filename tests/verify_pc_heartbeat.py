@@ -63,7 +63,7 @@ def verify(pc_cli, supports_heartbeat):
             if url.path == "/healthz":
                 self.respond(200, {"status": "ok"})
                 return
-            if url.path == "/v1/pc/history-requests":
+            if url.path in ("/v1/pc/history-requests", "/v1/pc/speech-requests"):
                 self.respond(200, {"request": None})
                 return
             assert url.path == "/v1/pc/commands"

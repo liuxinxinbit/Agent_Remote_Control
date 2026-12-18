@@ -13,11 +13,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.agentremotecontrol.app.data.AuthenticatedImageLoader
 import com.agentremotecontrol.app.ui.AuthScreen
 import com.agentremotecontrol.app.ui.CommandComposerDialog
 import com.agentremotecontrol.app.ui.InviteDialog
@@ -52,6 +54,10 @@ fun AgentRemoteControlApp(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val context = LocalContext.current
+    val imageLoader = remember(context.applicationContext, viewModel) {
+        AuthenticatedImageLoader.create(context.applicationContext, viewModel::getBearerToken)
+    }
     val pcListState = rememberSaveableStateHolder()
 
     // Pause polling in background and refresh immediately when returning to foreground
@@ -112,18 +118,40 @@ fun AgentRemoteControlApp(
     }
 
     if (selectedPc != null && conversation != null && openSession != null) {
+        val existingDraftText = state.drafts["continue:${selectedPc.pcId}:${openSession.sessionId}"]?.text.orEmpty()
         SessionConversationScreen(
+            pcDisplayName = selectedPc.displayName,
             session = openSession,
             conversation = conversation,
             media = state.mediaDialog,
             isOnline = state.isOnline,
             workspaces = pcSnapshot?.workspaces.orEmpty(),
+            imageLoader = imageLoader,
+            voiceMode = state.voiceMode,
+            isTranscribingVoice = state.isTranscribingVoice,
+            onCancelTranscription = viewModel::cancelTranscription,
+            directSendInChat = state.directSendInChat,
+            isSendingInline = state.isSendingInlineCommand,
+            initialDraftText = existingDraftText,
             snackbar = snackbarHostState,
+            buildMediaUrl = { mediaId -> viewModel.buildMediaContentUrl(selectedPc.pcId, mediaId) },
             onBack = viewModel::closeConversation,
             onLoadHistory = viewModel::loadConversationHistory,
             onRefreshMedia = viewModel::refreshSessionMedia,
             onSelectMedia = viewModel::selectSessionMedia,
-            onContinue = { ws -> viewModel.openContinueSessionComposer(selectedPc, openSession, ws) }
+            onOpenMediaBlock = { ref -> viewModel.openMediaFromBlock(selectedPc.pcId, ref) },
+            onSelectVoiceMode = viewModel::setVoiceMode,
+            onToggleDirectSend = viewModel::toggleDirectSendInChat,
+            onTranscribeAudioOnPc = { bytes, mime, onReady ->
+                viewModel.transcribeSpeechOnPc(selectedPc.pcId, bytes, mime, onReady)
+            },
+            onSendFollowUp = { ws, text, _ ->
+                viewModel.submitInlineFollowUp(selectedPc, openSession, ws, text)
+            },
+            onOpenFullComposer = { ws, text ->
+                viewModel.openContinueSessionComposerWithText(selectedPc, openSession, ws, text)
+            },
+            onNotice = showNotice
         )
     } else if (selectedPc != null) {
         pcListState.SaveableStateProvider(selectedPc.pcId) {
@@ -170,6 +198,12 @@ fun AgentRemoteControlApp(
     CommandComposerDialog(
         state = state.composer,
         availableWorkspaces = composerWorkspaces,
+        voiceMode = state.voiceMode,
+        isTranscribingVoice = state.isTranscribingVoice,
+        onCancelTranscription = viewModel::cancelTranscription,
+        onSelectVoiceMode = viewModel::setVoiceMode,
+        onTranscribeAudioOnPc = viewModel::transcribeSpeechOnPc,
+        onNotice = showNotice,
         onSelectWorkspace = viewModel::updateComposerWorkspace,
         onSelectProvider = viewModel::updateComposerProvider,
         onTextChange = viewModel::updateComposerText,
@@ -203,9 +237,13 @@ fun AgentRemoteControlApp(
     if (openSession != null && state.mediaDialog.preview != null) {
         SessionMediaDialog(
             state = state.mediaDialog,
+            imageLoader = imageLoader,
+            buildMediaUrl = viewModel::buildMediaContentUrl,
             getAuthHeaders = viewModel::getMediaAuthHeaders,
             onRefresh = viewModel::refreshSessionMedia,
             onSelectMedia = viewModel::selectSessionMedia,
+            onSaveMedia = { item -> viewModel.saveMediaToGallery(context, item) },
+            onShareMedia = { item -> viewModel.shareMedia(context, item) },
             onBackFromPreview = viewModel::closeMediaPreview,
             onDismiss = viewModel::closeMediaPreview
         )

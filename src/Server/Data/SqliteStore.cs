@@ -1649,6 +1649,68 @@ public sealed class SqliteStore
         return new GetPcMediaOutcome(GetPcMediaStatus.Found, item);
     }
 
+    public bool HasActivePcForUser(string ownerUserId, Guid pcId)
+    {
+        string normalizedPcId = pcId.ToString("D");
+        using SqliteConnection connection = OpenConnection();
+        using SqliteCommand checkPcCmd = connection.CreateCommand();
+        checkPcCmd.CommandText = """
+            SELECT 1
+            FROM devices
+            WHERE device_type = 'pc'
+              AND pc_id = @pcId
+              AND owner_user_id = @ownerUserId
+              AND revoked_at_utc IS NULL
+            LIMIT 1;
+            """;
+        checkPcCmd.Parameters.AddWithValue("@pcId", normalizedPcId);
+        checkPcCmd.Parameters.AddWithValue("@ownerUserId", ownerUserId);
+        return checkPcCmd.ExecuteScalar() is not null;
+    }
+
+    public IReadOnlyList<(Guid PcId, Guid MediaId, long SizeBytes)> ListOldestMediaForEviction(
+        DateTimeOffset olderThanUtc,
+        int limit = 64)
+    {
+        string cutoffIso = FormatUtc(olderThanUtc);
+        using SqliteConnection connection = OpenConnection();
+        using SqliteCommand queryCmd = connection.CreateCommand();
+        queryCmd.CommandText = """
+            SELECT pc_id, media_id, size_bytes
+            FROM pc_media
+            WHERE created_at_utc <= @cutoff
+            ORDER BY created_at_utc ASC, media_id ASC
+            LIMIT @limit;
+            """;
+        queryCmd.Parameters.AddWithValue("@cutoff", cutoffIso);
+        queryCmd.Parameters.AddWithValue("@limit", Math.Clamp(limit, 1, 256));
+
+        var results = new List<(Guid, Guid, long)>();
+        using SqliteDataReader reader = queryCmd.ExecuteReader();
+        while (reader.Read())
+        {
+            if (Guid.TryParse(reader.GetString(0), out Guid pcId) &&
+                Guid.TryParse(reader.GetString(1), out Guid mediaId))
+            {
+                results.Add((pcId, mediaId, reader.GetInt64(2)));
+            }
+        }
+        return results;
+    }
+
+    public bool DeletePcMediaRow(Guid pcId, Guid mediaId)
+    {
+        using SqliteConnection connection = OpenConnection();
+        using SqliteCommand deleteCmd = connection.CreateCommand();
+        deleteCmd.CommandText = """
+            DELETE FROM pc_media
+            WHERE pc_id = @pcId AND media_id = @mediaId;
+            """;
+        deleteCmd.Parameters.AddWithValue("@pcId", pcId.ToString("D"));
+        deleteCmd.Parameters.AddWithValue("@mediaId", mediaId.ToString("D"));
+        return deleteCmd.ExecuteNonQuery() > 0;
+    }
+
     private static void MigrateSchemaIfNeeded(SqliteConnection connection)
     {
         HashSet<string> deviceColumns = GetTableColumns(connection, "devices");

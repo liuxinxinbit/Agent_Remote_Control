@@ -22,8 +22,8 @@ android {
         applicationId = "com.agentremotecontrol.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.2.10-beta"
+        versionCode = 13
+        versionName = "0.3.0-beta"
         buildConfigField("String", "ARC_DEFAULT_SERVER_URL", JsonOutput.toJson(defaultArcServerUrl.get()))
         buildConfigField("String", "ARC_LEGACY_SERVER_URL", JsonOutput.toJson(previousArcServerUrl.get()))
 
@@ -90,6 +90,16 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
+
+    val commonmarkVersion = "0.24.0"
+    implementation("org.commonmark:commonmark:$commonmarkVersion")
+    implementation("org.commonmark:commonmark-ext-gfm-tables:$commonmarkVersion")
+    implementation("org.commonmark:commonmark-ext-gfm-strikethrough:$commonmarkVersion")
+
+    val coilVersion = "3.0.4"
+    implementation("io.coil-kt.coil3:coil-compose:$coilVersion")
+    implementation("io.coil-kt.coil3:coil-network-okhttp:$coilVersion")
+    implementation("io.coil-kt.coil3:coil-gif:$coilVersion")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 

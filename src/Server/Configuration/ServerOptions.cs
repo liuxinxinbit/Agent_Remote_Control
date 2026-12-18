@@ -68,4 +68,24 @@ public sealed class ServerOptions
     /// Maximum failed login attempts allowed per client IP within the rate-limit window.
     /// </summary>
     public int LoginMaxFailedAttemptsPerIp { get; set; } = 25;
+
+    /// <summary>
+    /// Maximum total bytes stored on disk for result media before oldest entries are evicted.
+    /// </summary>
+    public long MaxStoredMediaBytes { get; set; } = 512L * 1024 * 1024;
+
+    /// <summary>
+    /// Minimum age in seconds before stored media files are eligible for automatic LRU eviction.
+    /// </summary>
+    public int MediaEvictionMinAgeSeconds { get; set; } = 600;
+
+    /// <summary>
+    /// Maximum HTTP body bytes allowed when a PC submits a structured conversation history page.
+    /// </summary>
+    public int MaxHistoryBodyBytes { get; set; } = 1_572_864;
+
+    /// <summary>
+    /// Maximum raw audio payload bytes accepted for PC-assisted speech transcription.
+    /// </summary>
+    public int MaxSpeechAudioBytes { get; set; } = 2 * 1024 * 1024;
 }

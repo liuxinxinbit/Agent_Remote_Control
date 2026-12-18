@@ -1,6 +1,8 @@
 package com.agentremotecontrol.app.ui
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
@@ -22,6 +24,8 @@ import com.agentremotecontrol.app.data.CreateInviteResponse
 import com.agentremotecontrol.app.data.KeystoreTokenStorage
 import com.agentremotecontrol.app.data.LegacyCredentialInfo
 import com.agentremotecontrol.app.data.LocalStateStore
+import com.agentremotecontrol.app.data.MediaBlockRefDto
+import com.agentremotecontrol.app.data.MediaExportHelper
 import com.agentremotecontrol.app.data.NetworkMonitor
 import com.agentremotecontrol.app.data.PcSnapshotResponse
 import com.agentremotecontrol.app.data.PcSummary
@@ -32,6 +36,7 @@ import com.agentremotecontrol.app.data.ConversationMessage
 import com.agentremotecontrol.app.data.TrackedCommand
 import com.agentremotecontrol.app.data.UrlValidationResult
 import com.agentremotecontrol.app.data.WorkspaceDto
+import com.agentremotecontrol.app.ui.voice.VoiceEngineMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -94,13 +99,13 @@ enum class MediaKind {
 fun classifyMediaKind(contentType: String, fileName: String): MediaKind {
     val mime = contentType.substringBefore(';').trim().lowercase()
     when (mime) {
-        "image/png", "image/jpeg", "image/jpg", "image/webp" -> return MediaKind.IMAGE
+        "image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif" -> return MediaKind.IMAGE
         "video/mp4", "video/webm" -> return MediaKind.VIDEO
     }
     if (mime.isEmpty() || mime == "application/octet-stream") {
         val ext = fileName.substringAfterLast('.', "").trim().lowercase()
         return when (ext) {
-            "png", "jpg", "jpeg", "webp" -> MediaKind.IMAGE
+            "png", "jpg", "jpeg", "webp", "gif" -> MediaKind.IMAGE
             "mp4", "webm" -> MediaKind.VIDEO
             else -> MediaKind.UNSUPPORTED
         }
@@ -124,6 +129,7 @@ data class SessionMediaDialogState(
     val sessionId: String = "",
     val sessionTitle: String = "",
     val isLoading: Boolean = false,
+    val isExporting: Boolean = false,
     val items: List<SessionMediaItemDto> = emptyList(),
     val error: String? = null,
     val isUnsupportedServer: Boolean = false,
@@ -199,6 +205,10 @@ data class MainUiState(
     val logoutDialog: LogoutDialogState = LogoutDialogState(),
     val mediaDialog: SessionMediaDialogState = SessionMediaDialogState(),
     val conversation: ConversationState? = null,
+    val voiceMode: VoiceEngineMode = VoiceEngineMode.DEVICE,
+    val isTranscribingVoice: Boolean = false,
+    val directSendInChat: Boolean = true,
+    val isSendingInlineCommand: Boolean = false,
     val bannerMessage: String? = null
 )
 
@@ -221,15 +231,6 @@ internal object ComposerTargetLogic {
         availableWorkspaces: List<WorkspaceDto>
     ): SessionContinueState {
         val isNativeAntigravity = session.sessionId.startsWith("native-antigravity:")
-        if (isNativeAntigravity && session.workspaceId != "ws-full-antigravity") {
-            return SessionContinueState(
-                canContinue = false,
-                isQueuedFollowUp = false,
-                readOnlyHint = "桌面会话 · 仅查看",
-                blockReason = "该 Antigravity 桌面会话当前仅支持查看"
-            )
-        }
-
         val authorizedWorkspace = availableWorkspaces.firstOrNull {
             session.workspaceId.isNotBlank() &&
                 it.workspaceId == session.workspaceId &&
@@ -339,9 +340,6 @@ internal object ComposerTargetLogic {
             if (composer.sessionId.isBlank()) {
                 return "目标会话无效，请重新选择会话"
             }
-            if (composer.sessionId.startsWith("native-antigravity:") && composer.workspaceId != "ws-full-antigravity") {
-                return "该 Antigravity 桌面会话当前仅支持查看"
-            }
             if (composer.workspaceId.isBlank()) {
                 return "该会话未关联已授权工作区，请先在 PC 端授权对应工作区"
             }
@@ -401,7 +399,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val localStateStore = LocalStateStore(application)
     private val apiClient = ApiClient()
 
-    private val _uiState = MutableStateFlow(MainUiState())
+    private val voicePreferences = application.getSharedPreferences("voice", Context.MODE_PRIVATE)
+    private fun preferredVoiceMode(): VoiceEngineMode {
+        val saved = voicePreferences.getString("engine", null)
+        val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        return if (saved == VoiceEngineMode.PC_HIGH_PRECISION.name ||
+            intent.resolveActivity(getApplication<Application>().packageManager) == null
+        ) VoiceEngineMode.PC_HIGH_PRECISION else VoiceEngineMode.DEVICE
+    }
+
+    private val _uiState = MutableStateFlow(MainUiState(voiceMode = preferredVoiceMode()))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var pollingJob: Job? = null
@@ -624,6 +631,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     _uiState.update {
                         MainUiState(
+                            voiceMode = preferredVoiceMode(),
                             accountSession = config,
                             isOnline = it.isOnline,
                             authServerUrl = normalizedUrl,
@@ -785,6 +793,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun performLocalSignOut(lastServerUrl: String, message: String) {
+        cancelTranscription()
         sessionGeneration += 1L
         sessionVerified = false
         stopPolling()
@@ -835,6 +844,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeConversation() {
+        cancelTranscription()
         conversationJob?.cancel()
         conversationJob = null
         _uiState.update { it.copy(conversation = null) }
@@ -1568,6 +1578,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissComposer(saveDraftIfNonEmpty: Boolean = true) {
+        cancelTranscription()
         val c = _uiState.value.composer
         if (saveDraftIfNonEmpty && c.text.isNotBlank()) {
             persistDraftFromComposer(c, c.error)
@@ -1821,6 +1832,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val gen = sessionGeneration
         val pcId = dialog.pcId
+        if (kind == MediaKind.IMAGE) {
+            _uiState.update {
+                it.copy(
+                    mediaDialog = it.mediaDialog.copy(
+                        preview = MediaPreviewState(
+                            item = item,
+                            kind = MediaKind.IMAGE,
+                            isLoading = false
+                        )
+                    )
+                )
+            }
+            return
+        }
+
         _uiState.update {
             it.copy(
                 mediaDialog = it.mediaDialog.copy(
@@ -1835,59 +1861,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         mediaPreviewJob = viewModelScope.launch {
             when (kind) {
-                MediaKind.IMAGE -> {
-                    when (val res = apiClient.fetchMediaBytes(session.serverUrl, token, pcId, item.mediaId)) {
-                        is ApiResult.Success -> {
-                            if (gen != sessionGeneration) return@launch
-                            val decoded = withContext(Dispatchers.Default) {
-                                decodeBoundedImageBitmap(res.data, MAX_IMAGE_PREVIEW_DIM_PX)
-                            }
-                            if (gen != sessionGeneration) return@launch
-                            _uiState.update { current ->
-                                if (current.mediaDialog.preview?.item?.mediaId != item.mediaId) return@update current
-                                current.copy(
-                                    mediaDialog = current.mediaDialog.copy(
-                                        preview = if (decoded != null) {
-                                            MediaPreviewState(
-                                                item = item,
-                                                kind = MediaKind.IMAGE,
-                                                isLoading = false,
-                                                imageBitmap = decoded
-                                            )
-                                        } else {
-                                            MediaPreviewState(
-                                                item = item,
-                                                kind = MediaKind.IMAGE,
-                                                isLoading = false,
-                                                error = "图片解码失败或格式不受支持"
-                                            )
-                                        }
-                                    )
-                                )
-                            }
-                        }
-                        is ApiResult.Error -> {
-                            if (gen != sessionGeneration) return@launch
-                            if (res.httpCode == 401) {
-                                handleUnauthorizedSession("登录状态已失效，请重新登录")
-                                return@launch
-                            }
-                            _uiState.update { current ->
-                                if (current.mediaDialog.preview?.item?.mediaId != item.mediaId) return@update current
-                                current.copy(
-                                    mediaDialog = current.mediaDialog.copy(
-                                        preview = MediaPreviewState(
-                                            item = item,
-                                            kind = MediaKind.IMAGE,
-                                            isLoading = false,
-                                            error = res.message
-                                        )
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
+                MediaKind.IMAGE -> Unit
                 MediaKind.VIDEO -> {
                     when (val res = apiClient.preflightMediaStream(session.serverUrl, token, pcId, item.mediaId)) {
                         is ApiResult.Success -> {
@@ -1937,6 +1911,371 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val token = tokenStorage.loadBearerToken()
         if (token.isNullOrBlank()) return null
         return mapOf("Authorization" to "Bearer $token")
+    }
+
+    fun getBearerToken(): String? = tokenStorage.loadBearerToken()
+
+    fun buildMediaContentUrl(pcId: String, mediaId: String): String {
+        val serverUrl = _uiState.value.accountSession?.serverUrl ?: return ""
+        return apiClient.buildMediaContentUrl(serverUrl, pcId, mediaId)
+    }
+
+    fun setVoiceMode(mode: VoiceEngineMode) {
+        voicePreferences.edit().putString("engine", mode.name).apply()
+        _uiState.update { it.copy(voiceMode = mode) }
+    }
+
+    fun toggleDirectSendInChat() {
+        _uiState.update {
+            val next = !it.directSendInChat
+            it.copy(
+                directSendInChat = next,
+                bannerMessage = if (next) "对话内已开启「一键直发」" else "对话内已开启「发送前目标确认」"
+            )
+        }
+    }
+
+    fun openContinueSessionComposerWithText(
+        pc: PcSummary,
+        session: SessionDto,
+        workspace: WorkspaceDto?,
+        prefillText: String
+    ) {
+        openContinueSessionComposer(pc, session, workspace)
+        if (prefillText.isNotBlank()) {
+            updateComposerText(prefillText)
+        }
+    }
+
+    fun submitInlineFollowUp(
+        pc: PcSummary,
+        session: SessionDto,
+        workspace: WorkspaceDto?,
+        text: String
+    ) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val account = _uiState.value.accountSession ?: return
+        val token = tokenStorage.loadBearerToken()
+        if (token.isNullOrBlank()) {
+            handleUnauthorizedSession("本地凭据不可用，请重新登录")
+            return
+        }
+
+        val workspaces = _uiState.value.snapshots[pc.pcId]?.workspaces.orEmpty()
+        val evaluation = ComposerTargetLogic.evaluateSessionContinue(session, workspaces)
+        if (!evaluation.canContinue) {
+            _uiState.update { it.copy(bannerMessage = evaluation.blockReason ?: "该会话当前仅支持查看") }
+            return
+        }
+
+        val resolvedWorkspace = workspace?.takeIf { candidate ->
+            workspaces.any {
+                it.workspaceId == candidate.workspaceId &&
+                    ComposerTargetLogic.isWorkspaceCompatibleWithProvider(it, session.provider)
+            }
+        } ?: workspaces.firstOrNull {
+            session.workspaceId.isNotBlank() &&
+                it.workspaceId == session.workspaceId &&
+                ComposerTargetLogic.isWorkspaceCompatibleWithProvider(it, session.provider)
+        }
+        if (resolvedWorkspace == null) {
+            _uiState.update { it.copy(bannerMessage = "该会话所属工作区尚未在 PC 端授权") }
+            return
+        }
+
+        val draftKey = "continue:${pc.pcId}:${session.sessionId}"
+        val commandId = UUID.randomUUID().toString()
+        val provider = session.provider.ifBlank { resolvedWorkspace.provider.ifBlank { AgentProvider.CODEX } }
+        val workspaceName = resolvedWorkspace.displayName.ifBlank { resolvedWorkspace.workspaceId }
+        val sessionTitle = session.title.ifBlank { "会话 ${session.sessionId.take(8)}" }
+
+        if (!_uiState.value.isOnline) {
+            val draft = CommandDraft(
+                draftKey = draftKey,
+                commandId = commandId,
+                pcId = pc.pcId,
+                pcDisplayName = pc.displayName,
+                workspaceId = resolvedWorkspace.workspaceId,
+                workspaceDisplayName = workspaceName,
+                provider = provider,
+                sessionId = session.sessionId,
+                sessionTitle = sessionTitle,
+                action = CommandAction.CONTINUE,
+                text = trimmed,
+                lastError = "手机网络已断开，已保存为草稿。"
+            )
+            val updated = _uiState.value.drafts + (draftKey to draft)
+            localStateStore.saveDrafts(account.userId, updated)
+            _uiState.update { it.copy(drafts = updated, bannerMessage = "网络已断开，指令已自动保存为草稿") }
+            return
+        }
+
+        val request = CreateCommandRequest(
+            commandId = commandId,
+            pcId = pc.pcId,
+            sessionId = session.sessionId,
+            text = trimmed,
+            action = CommandAction.CONTINUE,
+            provider = provider,
+            workspaceId = resolvedWorkspace.workspaceId
+        )
+        val gen = sessionGeneration
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSendingInlineCommand = true) }
+            when (val res = apiClient.submitCommand(account.serverUrl, token, request)) {
+                is ApiResult.Success -> {
+                    if (gen != sessionGeneration) return@launch
+                    removeDraft(draftKey)
+                    val tracked = TrackedCommand(
+                        command = res.data,
+                        pcDisplayName = pc.displayName,
+                        workspaceDisplayName = workspaceName,
+                        sessionTitle = sessionTitle,
+                        lastPolledAtMs = System.currentTimeMillis()
+                    )
+                    val merged = listOf(tracked) + _uiState.value.trackedCommands.filterNot {
+                        it.command.commandId == tracked.command.commandId
+                    }
+                    localStateStore.saveTrackedCommands(account.userId, merged)
+                    val statusLabel = Formatters.commandStatusLabel(res.data.status)
+                    val banner = if (evaluation.isQueuedFollowUp) {
+                        "已排队发送至「${pc.displayName}」（$statusLabel）"
+                    } else {
+                        "指令已发送至「${pc.displayName}」（$statusLabel）"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            trackedCommands = merged,
+                            isSendingInlineCommand = false,
+                            bannerMessage = banner
+                        )
+                    }
+                    refreshNow()
+                    receiptRequests.trySend(Unit)
+                    delay(1_200)
+                    loadConversationHistory(older = false)
+                }
+                is ApiResult.Error -> {
+                    if (gen != sessionGeneration) return@launch
+                    if (res.httpCode == 401) {
+                        handleUnauthorizedSession("登录状态已失效，请重新登录")
+                        return@launch
+                    }
+                    val draft = CommandDraft(
+                        draftKey = draftKey,
+                        commandId = commandId,
+                        pcId = pc.pcId,
+                        pcDisplayName = pc.displayName,
+                        workspaceId = resolvedWorkspace.workspaceId,
+                        workspaceDisplayName = workspaceName,
+                        provider = provider,
+                        sessionId = session.sessionId,
+                        sessionTitle = sessionTitle,
+                        action = CommandAction.CONTINUE,
+                        text = trimmed,
+                        lastError = res.message
+                    )
+                    val updated = _uiState.value.drafts + (draftKey to draft)
+                    localStateStore.saveDrafts(account.userId, updated)
+                    _uiState.update {
+                        it.copy(
+                            drafts = updated,
+                            isSendingInlineCommand = false,
+                            bannerMessage = "发送失败，已存为草稿：${res.message}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private var speechJob: Job? = null
+
+    fun cancelTranscription() {
+        speechJob?.cancel()
+        speechJob = null
+        _uiState.update { it.copy(isTranscribingVoice = false) }
+    }
+
+    fun transcribeSpeechOnPc(
+        pcId: String,
+        audioBytes: ByteArray,
+        contentType: String,
+        onTextReady: (String) -> Unit
+    ) {
+        val account = _uiState.value.accountSession ?: return
+        val token = tokenStorage.loadBearerToken()
+        if (token.isNullOrBlank()) {
+            handleUnauthorizedSession("本地凭据不可用，请重新登录")
+            return
+        }
+        if (!_uiState.value.isOnline) {
+            _uiState.update { it.copy(bannerMessage = "当前无网络，无法使用电脑高精度语音识别") }
+            return
+        }
+
+        val gen = sessionGeneration
+        if (speechJob?.isActive == true) return
+        speechJob = viewModelScope.launch {
+            _uiState.update { it.copy(isTranscribingVoice = true) }
+            try {
+                when (val initial = apiClient.transcribeSpeech(account.serverUrl, token, pcId, audioBytes, contentType, "zh")) {
+                    is ApiResult.Success -> {
+                        if (gen != sessionGeneration) return@launch
+                        val requestId = initial.data.requestId
+                        var resp = initial.data
+                        // The PC can spend 45 s transcribing after the initial 15 s server wait.
+                        val deadline = SystemClock.elapsedRealtime() + 44_000L
+                        while (resp.status == "pending" && requestId.isNotBlank() &&
+                            SystemClock.elapsedRealtime() < deadline
+                        ) {
+                            delay(700)
+                            if (gen != sessionGeneration) return@launch
+                            when (val poll = apiClient.pollSpeechTranscription(account.serverUrl, token, pcId, requestId)) {
+                                is ApiResult.Success -> resp = poll.data
+                                is ApiResult.Error -> {
+                                    if (gen != sessionGeneration) return@launch
+                                    if (poll.httpCode == 401) {
+                                        handleUnauthorizedSession("登录状态已失效，请重新登录")
+                                        return@launch
+                                    }
+                                    if (poll.httpCode == null || poll.httpCode in 500..599) {
+                                        delay(800)
+                                        continue
+                                    }
+                                    _uiState.update { it.copy(bannerMessage = "语音转写失败：${poll.message}") }
+                                    return@launch
+                                }
+                            }
+                        }
+
+                        if (!isActive || gen != sessionGeneration) return@launch
+                        when (resp.status) {
+                            "ready" -> {
+                                val text = resp.text?.trim().orEmpty()
+                                if (text.isNotBlank()) {
+                                    onTextReady(text)
+                                } else {
+                                    _uiState.update { it.copy(bannerMessage = "电脑未识别到清晰语音，请重试") }
+                                }
+                            }
+                            "pending" -> _uiState.update { it.copy(bannerMessage = "电脑响应超时，请确认 PC 客户端在线且已配置本地 STT") }
+                            else -> _uiState.update { it.copy(bannerMessage = resp.error ?: "电脑端语音转写失败") }
+                        }
+                    }
+                    is ApiResult.Error -> {
+                        if (gen != sessionGeneration) return@launch
+                        if (initial.httpCode == 401) {
+                            handleUnauthorizedSession("登录状态已失效，请重新登录")
+                            return@launch
+                        }
+                        val hint = if (initial.httpCode == 404 || initial.httpCode == 405) {
+                            "云端 Server 尚未升级语音中继接口，请先使用「本机语音」"
+                        } else {
+                            "电脑语音转写失败：${initial.message}"
+                        }
+                        _uiState.update { it.copy(bannerMessage = hint) }
+                    }
+                }
+            } finally {
+                if (isActive && gen == sessionGeneration) {
+                    _uiState.update { it.copy(isTranscribingVoice = false) }
+                }
+            }
+        }
+    }
+
+    fun openMediaFromBlock(pcId: String, ref: MediaBlockRefDto) {
+        val item = SessionMediaItemDto(
+            mediaId = ref.mediaId,
+            fileName = ref.fileName,
+            contentType = ref.contentType,
+            sizeBytes = ref.sizeBytes
+        )
+        _uiState.update { state ->
+            val current = state.mediaDialog
+            val mergedItems = if (current.items.any { it.mediaId == item.mediaId }) {
+                current.items
+            } else {
+                current.items + item
+            }
+            state.copy(
+                mediaDialog = current.copy(
+                    visible = true,
+                    pcId = current.pcId.ifBlank { pcId },
+                    items = mergedItems
+                )
+            )
+        }
+        selectSessionMedia(item)
+    }
+
+    fun saveMediaToGallery(context: Context, item: SessionMediaItemDto) {
+        val pcId = _uiState.value.mediaDialog.pcId.ifBlank { _uiState.value.selectedPcId.orEmpty() }
+        val url = buildMediaContentUrl(pcId, item.mediaId)
+        val token = tokenStorage.loadBearerToken()
+        if (url.isBlank() || token.isNullOrBlank()) {
+            _uiState.update { it.copy(bannerMessage = "凭据或媒体地址不可用") }
+            return
+        }
+        val isVideo = classifyMediaKind(item.contentType, item.fileName) == MediaKind.VIDEO
+        viewModelScope.launch {
+            _uiState.update { it.copy(mediaDialog = it.mediaDialog.copy(isExporting = true)) }
+            val result = MediaExportHelper.saveMediaToGallery(
+                context = context,
+                mediaUrl = url,
+                bearerToken = token,
+                fileName = item.fileName,
+                contentType = item.contentType,
+                isVideo = isVideo
+            )
+            _uiState.update {
+                it.copy(
+                    mediaDialog = it.mediaDialog.copy(isExporting = false),
+                    bannerMessage = result.fold(
+                        onSuccess = { name -> "已保存到系统相册：$name" },
+                        onFailure = { err -> "保存失败：${err.message ?: "未知错误"}" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun shareMedia(context: Context, item: SessionMediaItemDto) {
+        val pcId = _uiState.value.mediaDialog.pcId.ifBlank { _uiState.value.selectedPcId.orEmpty() }
+        val url = buildMediaContentUrl(pcId, item.mediaId)
+        val token = tokenStorage.loadBearerToken()
+        if (url.isBlank() || token.isNullOrBlank()) {
+            _uiState.update { it.copy(bannerMessage = "凭据或媒体地址不可用") }
+            return
+        }
+        val isVideo = classifyMediaKind(item.contentType, item.fileName) == MediaKind.VIDEO
+        viewModelScope.launch {
+            _uiState.update { it.copy(mediaDialog = it.mediaDialog.copy(isExporting = true)) }
+            val result = MediaExportHelper.downloadForShare(
+                context = context,
+                mediaUrl = url,
+                bearerToken = token,
+                fileName = item.fileName,
+                contentType = item.contentType,
+                isVideo = isVideo
+            )
+            _uiState.update { it.copy(mediaDialog = it.mediaDialog.copy(isExporting = false)) }
+            result.fold(
+                onSuccess = { intent ->
+                    runCatching {
+                        context.startActivity(Intent.createChooser(intent, "分享 ${item.fileName}"))
+                    }.onFailure { err ->
+                        _uiState.update { it.copy(bannerMessage = "无法打开系统分享：${err.message}") }
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(bannerMessage = "准备分享失败：${err.message ?: "未知错误"}") }
+                }
+            )
+        }
     }
 
     private fun fetchSessionMediaList(pcId: String, sessionId: String) {

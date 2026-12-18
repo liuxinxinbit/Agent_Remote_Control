@@ -162,6 +162,10 @@ public partial class MainWindow : Window
         {
             AgyExeTextBox.Text = snap.AntigravityExecutablePath;
         }
+        if (!SpeechCliTextBox.IsFocused && !string.IsNullOrWhiteSpace(snap.SpeechCliCommand))
+        {
+            SpeechCliTextBox.Text = snap.SpeechCliCommand;
+        }
 
         // Tool recognition cards
         RenderToolDiscovery(snap.ToolDiscovery, snap.Workspaces);
@@ -570,7 +574,8 @@ public partial class MainWindow : Window
                 CodexExeTextBox.Text,
                 AgyExeTextBox.Text,
                 pollSec,
-                DisplayNameTextBox.Text);
+                DisplayNameTextBox.Text,
+                SpeechCliTextBox.Text);
             SetFeedback("配置已保存，正在按新配置重新识别...");
             ToolDiscoverySnapshot discovery = await _runtime.DiscoverToolsAsync(createDefaultWorkspacesIfEmpty: true);
             SetFeedback(discovery.Summary);

@@ -8,6 +8,8 @@ import subprocess
 
 SOURCE = r"""
 using System.Reflection;
+using System.Text;
+using Arc.Protocol;
 using Microsoft.Data.Sqlite;
 using PcClient.Core.Models;
 using PcClient.Core.Runtime;
@@ -63,6 +65,60 @@ Require(projected.Status == "running" && projected.SessionId == "managed" && pro
 Require(Project(managed, busy, executing: true).Status == "idle", "Current managed command lost precedence");
 Require(Project(projected, done).Status == "idle", "Desktop completion was hidden by stale managed state");
 Console.WriteLine("PASS Antigravity background run, waiting, completion, and managed shadow handling");
+
+var resolve = monitor.GetMethod("ResolveDesktopWorkspaceId", PrivateStatic)!;
+var workspace = new AuthorizedWorkspace {
+    WorkspaceId = "studio", AbsolutePath = Directory.GetCurrentDirectory(),
+    Provider = "antigravity", AllowRemoteControl = true
+};
+var state = new PcClientState { Workspaces = [workspace] };
+var observed = new ManagedSessionRecord {
+    NativeSessionId = Guid.NewGuid().ToString(), NativeWorkspacePath = workspace.AbsolutePath
+};
+typeof(ManagedSessionRecord).GetProperty("UseAntigravityDesktopStorage",
+    BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(observed, true);
+string Route() => (string)resolve.Invoke(null, ["antigravity", observed, state])!;
+Require(Route() == "studio", "The matching authorized Antigravity project was not routable");
+workspace.AllowRemoteControl = false;
+Require(Route() == "antigravity-observed", "A revoked project remained writable");
+workspace.AllowRemoteControl = true;
+workspace.Provider = "codex";
+Require(Route() == "antigravity-observed", "Codex permission granted Antigravity access");
+workspace.Provider = "antigravity";
+observed.NativeWorkspacePath = Path.GetTempPath();
+Require(Route() == "antigravity-observed", "A different project inherited access");
+
+static byte[] Field(int number, byte[] value)
+{
+    using var stream = new MemoryStream();
+    using var writer = new BinaryWriter(stream);
+    writer.Write7BitEncodedInt(number * 8 + 2);
+    writer.Write7BitEncodedInt(value.Length);
+    writer.Write(value);
+    return stream.ToArray();
+}
+static byte[] Str(int number, string value) => Field(number, Encoding.UTF8.GetBytes(value));
+var history = monitor.Assembly.GetType("PcClient.Core.Execution.AntigravityConversationHistory")!;
+var parse = history.GetMethod("ParseStep", PrivateStatic)!;
+ContentBlock Tool(string name, string args, string output)
+{
+    byte[] call = Field(5, Field(4, [..Str(2, name), ..Str(3, args)]));
+    byte[] payload = [..call, ..Field(140, Field(2, Str(1, output)))];
+    var message = (ConversationMessage)parse.Invoke(null, ["1", 132, payload, 3])!;
+    return message.Blocks!.Single();
+}
+var commandBlock = Tool("run_command", "{\"CommandLine\":\"dotnet test\"}", "Command exited with code 1\nCommand output:\nfailed");
+Require(commandBlock.ExitCode == 1 && commandBlock.Status == "error" && commandBlock.Output!.EndsWith("failed"),
+    "Missing command output or incorrect exit status");
+var change = Tool("edit_file", "{\"Path\":\"app.py\",\"Edits\":[{\"Target\":\"old\",\"Replacement\":\"new\"}]}", "");
+Require(change.Kind == "file_diff" && change.Additions == 1 && change.Deletions == 1 && change.Diff!.Contains("+new"),
+    "Edit details lost");
+var longAnswer = new ConversationMessage("1", "assistant", "final", Blocks:
+    [..Enumerable.Repeat(new ContentBlock("command", Command:"echo"), 90), new ContentBlock("markdown", Text:"final")]);
+var limit = typeof(PcClientRuntime).GetMethod("LimitPhoneHistoryPage", PrivateStatic)!;
+var page = (ConversationMessage[])limit.Invoke(null, [new[] { longAnswer }])!;
+Require(page[0].Blocks!.Count <= 64 && page[0].Blocks!.Last().Text == "final", "Long history lost its final answer");
+Console.WriteLine("PASS scoped Antigravity permissions, command exit, edits and long answer preservation");
 
 static void Require(bool test, string error)
 {

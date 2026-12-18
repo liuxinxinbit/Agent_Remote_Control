@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>Server</RootNamespace>
     <AssemblyName>Server</AssemblyName>
-    <Version>0.2.9</Version>
+    <Version>0.3.0</Version>
   </PropertyGroup>
 
   <ItemGroup>

@@ -87,6 +87,59 @@ server {
     }
 
     # --------------------------------------------------------------------------
+    # 结果媒体上传上限为 256 MiB，关闭请求缓冲以减少磁盘和内存占用
+    # --------------------------------------------------------------------------
+    location ^~ /v1/pc/media/ {
+        client_max_body_size 256m;
+        proxy_pass http://agent_remote_control_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 60s;
+        proxy_request_buffering off;
+        proxy_buffering off;
+    }
+
+    # 结构化历史回传与短语音转写中继（上限 2m）
+    location ^~ /v1/pc/history-requests/ {
+        client_max_body_size 2m;
+        proxy_pass http://agent_remote_control_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 20s;
+        proxy_read_timeout 30s;
+        proxy_buffering off;
+    }
+
+    location ~ ^/v1/pcs/[^/]+/speech/ {
+        client_max_body_size 2m;
+        proxy_pass http://agent_remote_control_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 20s;
+        proxy_read_timeout 30s;
+        proxy_buffering off;
+    }
+
+    # --------------------------------------------------------------------------
     # A01 + A03-S HTTP 轮询 API 入口（/v1/*）
     # 注意：本内测阶段为纯 HTTP JSON 轮询，不包含 Upgrade/WebSocket 代理。
     # --------------------------------------------------------------------------

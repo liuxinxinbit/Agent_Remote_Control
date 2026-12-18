@@ -156,7 +156,7 @@ internal sealed partial class CommandExecutionEngine
         var target = ValidateCommandTarget(command);
         if (completed && target.IsValid && target.Workspace is { } workspace && turn.LastAnswer is { } resultText)
         {
-            await _resultMediaUploader.UploadAsync(serverUrl, token, command, workspace, resultText, cancellationToken).ConfigureAwait(false);
+            await _queueResultMedia(serverUrl, token, command, workspace, resultText, cancellationToken).ConfigureAwait(false);
         }
         await TryReportFinalResultAsync(serverUrl, token, entry.CommandId, ensureAckFirst: false, cancellationToken).ConfigureAwait(false);
     }

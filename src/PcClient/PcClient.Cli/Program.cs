@@ -376,7 +376,7 @@ public static class Program
             return 1;
         }
 
-        Console.WriteLine($"Resolved command '{commandId}' as '{status.ToLowerInvariant()}'.");
+        Console.WriteLine($"Resolved command '{commandId}' as '{(markCompleted ? "completed" : "failed")}'.");
         return 0;
     }
 
